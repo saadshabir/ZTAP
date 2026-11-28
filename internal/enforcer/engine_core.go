@@ -64,6 +64,17 @@ func newEngineCore(store enginePolicyStore, linker subjectLinker, logger *slog.L
 	}
 }
 
+// ClassifiedCgroups returns the cgroup IDs in the committed workload_class slot.
+func (e *engineCore) ClassifiedCgroups() []uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ids := make([]uint64, len(e.applied.Classified))
+	for i, key := range e.applied.Classified {
+		ids[i] = key.CgroupID
+	}
+	return ids
+}
+
 func (e *engineCore) Apply(ctx context.Context, desired policy.PolicySet) error {
 	return e.ApplyWithPolicyEpoch(ctx, desired, nil)
 }

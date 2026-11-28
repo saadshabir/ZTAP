@@ -24,7 +24,8 @@ func nativeObjectChanged(old, current any) bool {
 			return true
 		}
 		return previous.UID != next.UID || previous.Name != next.Name || previous.Namespace != next.Namespace ||
-			!maps.Equal(previous.Labels, next.Labels) || previous.Spec.NodeName != next.Spec.NodeName ||
+			!maps.Equal(previous.Labels, next.Labels) || !nativePodIdentityAnnotationsEqual(previous.Annotations, next.Annotations) ||
+			previous.Spec.NodeName != next.Spec.NodeName ||
 			previous.Spec.HostNetwork != next.Spec.HostNetwork || previous.Status.Phase != next.Status.Phase ||
 			previous.Status.QOSClass != next.Status.QOSClass || previous.Status.PodIP != next.Status.PodIP ||
 			!slices.Equal(previous.Status.PodIPs, next.Status.PodIPs) ||
@@ -50,6 +51,17 @@ func nativeObjectChanged(old, current any) bool {
 	default:
 		return true
 	}
+}
+
+func nativePodIdentityAnnotationsEqual(a, b map[string]string) bool {
+	for _, key := range [...]string{corev1.MirrorPodAnnotationKey, staticPodConfigHash, staticPodConfigSource} {
+		old, had := a[key]
+		current, has := b[key]
+		if had != has || old != current {
+			return false
+		}
+	}
+	return true
 }
 
 func nativeContainerStatusesEqual(a, b []corev1.ContainerStatus) bool {

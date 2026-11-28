@@ -36,7 +36,7 @@ type k8sSubjectResolver struct {
 // changes.
 type cgroupCacheKey struct {
 	containerID string
-	podUID      string
+	runtimeUID  string
 	qos         corev1.PodQOSClass
 }
 
@@ -138,13 +138,52 @@ func cgroupFilesystemIdentityForPath(path string) (cgroupFilesystemIdentity, err
 	return cgroupFilesystemIdentity{device: uint64(st.Dev), inode: uint64(st.Ino)}, nil
 }
 
-func findContainerCgroupPath(cgroupRoot string, pod *corev1.Pod, containerID string) (string, error) {
+const (
+	staticPodConfigSource = "kubernetes.io/config.source"
+	staticPodConfigHash   = "kubernetes.io/config.hash"
+)
+
+// A static Pod keeps its runtime UID when the API recreates its mirror.
+// The cgroup resolver also requires the full running container ID from status.
+func podRuntimeUID(pod *corev1.Pod) (string, error) {
 	if pod == nil {
 		return "", errors.New("pod is required to resolve a container cgroup")
 	}
 	if strings.TrimSpace(string(pod.UID)) == "" {
 		return "", errors.New("pod UID is required to resolve a container cgroup")
 	}
+	mirror, ok := pod.Annotations[corev1.MirrorPodAnnotationKey]
+	if !ok {
+		return string(pod.UID), nil
+	}
+	source := pod.Annotations[staticPodConfigSource]
+	if (source != "file" && source != "http") || pod.Annotations[staticPodConfigHash] != mirror {
+		return "", errors.New("inconsistent authenticated static Pod identity")
+	}
+	if !validRuntimePodUID(mirror) {
+		return "", errors.New("invalid static Pod runtime UID")
+	}
+	return mirror, nil
+}
+
+// Kubelet generates a 32-digit hex UID for a static manifest with no UID.
+// An explicit UUID keeps its canonical separators in the mirror annotations.
+func validRuntimePodUID(uid string) bool {
+	if len(uid) == 36 {
+		if uid[8] != '-' || uid[13] != '-' || uid[18] != '-' || uid[23] != '-' {
+			return false
+		}
+		uid = strings.ReplaceAll(uid, "-", "")
+	}
+	if len(uid) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(uid)
+	return err == nil
+}
+
+func findContainerCgroupPath(cgroupRoot string, key cgroupCacheKey) (string, error) {
+	containerID := key.containerID
 	if len(containerID) != 64 {
 		return "", errors.New("containerd ID must contain exactly 64 hex characters")
 	}
@@ -152,11 +191,7 @@ func findContainerCgroupPath(cgroupRoot string, pod *corev1.Pod, containerID str
 		return "", errors.New("containerd ID must contain exactly 64 hex characters")
 	}
 	containerID = strings.ToLower(containerID)
-	uidToken := strings.ReplaceAll(string(pod.UID), "-", "_")
-	qos := pod.Status.QOSClass
-	if qos == "" {
-		qos = corev1.PodQOSBurstable
-	}
+	uidToken := strings.ReplaceAll(key.runtimeUID, "-", "_")
 
 	podToken := "pod" + uidToken
 	// These are the two supported systemd layouts observed for containerd on
@@ -172,7 +207,7 @@ func findContainerCgroupPath(cgroupRoot string, pod *corev1.Pod, containerID str
 	var lastErr error
 	for _, layout := range layouts {
 		var podSlice []string
-		switch qos {
+		switch key.qos {
 		case corev1.PodQOSBestEffort:
 			podSlice = append(append([]string{}, layout.prefix...), layout.qosPrefix+"-besteffort.slice", layout.qosPrefix+"-besteffort-"+podToken+".slice")
 		case corev1.PodQOSGuaranteed:
@@ -221,11 +256,15 @@ func resolveCgroupPathUnderRoot(root, target string) (string, error) {
 	return filepath.Clean(resolvedTarget), nil
 }
 
-func (r *k8sSubjectResolver) resolvePodCgroupsCached(pod *corev1.Pod) ([]resolvedPodCgroup, policy.CgroupResolutionFailure) {
-	if pod == nil {
+func (r *k8sSubjectResolver) resolvePodCgroupsCached(pod *corev1.Pod, observedAt time.Time, active map[cgroupCacheKey]struct{}) ([]resolvedPodCgroup, policy.CgroupResolutionFailure) {
+	containerIDs, failure := extractRunningContainerdIDs(pod)
+	if len(containerIDs) == 0 {
+		return nil, failure
+	}
+	runtimeUID, err := podRuntimeUID(pod)
+	if err != nil {
 		return nil, policy.CgroupResolutionFailureNotFound
 	}
-	containerIDs, failure := extractRunningContainerdIDs(pod)
 	cgroups := make([]resolvedPodCgroup, 0, len(containerIDs))
 	seen := make(map[uint64]struct{})
 	qos := pod.Status.QOSClass
@@ -233,7 +272,9 @@ func (r *k8sSubjectResolver) resolvePodCgroupsCached(pod *corev1.Pod) ([]resolve
 		qos = corev1.PodQOSBurstable
 	}
 	for _, containerID := range containerIDs {
-		key := cgroupCacheKey{containerID: containerID, podUID: string(pod.UID), qos: qos}
+		key := cgroupCacheKey{containerID: containerID, runtimeUID: runtimeUID, qos: qos}
+		active[key] = struct{}{}
+		r.observeRunningContainer(key, observedAt)
 		if cached, ok := r.cachedCgroup(key); ok {
 			identity, err := cgroupFilesystemIdentityForPath(cached.value.Path)
 			if err == nil && identity == cached.identity {
@@ -246,7 +287,7 @@ func (r *k8sSubjectResolver) resolvePodCgroupsCached(pod *corev1.Pod) ([]resolve
 			r.deleteCachedCgroup(key)
 		}
 
-		path, err := findContainerCgroupPath(r.cgroupRoot, pod, containerID)
+		path, err := findContainerCgroupPath(r.cgroupRoot, key)
 		if err != nil {
 			if failure == policy.CgroupResolutionFailureNone {
 				failure = policy.CgroupResolutionFailureNotFound

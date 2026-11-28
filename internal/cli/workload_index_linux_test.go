@@ -14,7 +14,7 @@ import (
 func TestWorkloadSnapshotRejectsConflictingIdentitiesBeforePublication(t *testing.T) {
 	r := newK8sSubjectResolver(t.TempDir())
 	path := filepath.Join(r.cgroupRoot, "scope")
-	a, b := cgroupCacheKey{podUID: "pod-a", containerID: "a"}, cgroupCacheKey{podUID: "pod-b", containerID: "b"}
+	a, b := cgroupCacheKey{runtimeUID: "pod-a", containerID: "a"}, cgroupCacheKey{runtimeUID: "pod-b", containerID: "b"}
 	cached := cachedPodCgroup{value: resolvedPodCgroup{ID: 42, Path: path}, identity: cgroupFilesystemIdentity{device: 1, inode: 42}}
 	r.cacheCgroup(a, cached)
 	if err := r.publishWorkloadSnapshot(map[uint64]string{42: path}, map[cgroupCacheKey]struct{}{a: {}}); err != nil {

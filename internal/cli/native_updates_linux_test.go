@@ -67,6 +67,24 @@ func TestNativePodUpdatesRetainEnforcementFacts(t *testing.T) {
 	}
 }
 
+func TestNativePodIdentityAnnotationUpdates(t *testing.T) {
+	for _, key := range []string{corev1.MirrorPodAnnotationKey, staticPodConfigHash, staticPodConfigSource} {
+		t.Run(key, func(t *testing.T) {
+			absent := &corev1.Pod{}
+			empty := absent.DeepCopy()
+			empty.Annotations = map[string]string{key: ""}
+			set := empty.DeepCopy()
+			set.Annotations[key] = "updated"
+			if !nativeObjectChanged(absent, empty) || !nativeObjectChanged(empty, absent) || !nativeObjectChanged(empty, set) {
+				t.Fatal("identity annotation update was filtered")
+			}
+			if nativeObjectChanged(set, set.DeepCopy()) {
+				t.Fatal("identical identity annotations triggered reconciliation")
+			}
+		})
+	}
+}
+
 func TestNativeNamespaceNodeAndPolicyUpdateFiltering(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "a"}}}
 	otherNS := ns.DeepCopy()

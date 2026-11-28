@@ -44,6 +44,61 @@ func TestFlowAttributionKeepsCommittedPodWithDelayedEvent(t *testing.T) {
 	requireFlowUID(t, history, 5, 1, "")
 }
 
+func TestMirrorRecreationUpdatesAttributionWithinPolicyEpoch(t *testing.T) {
+	history := &flowDecisionHistory{}
+	old := map[uint64]telemetry.PodIdentity{41: {UID: "original"}}
+	current := map[uint64]telemetry.PodIdentity{41: {UID: "recreated"}}
+	if err := history.publish(5, func() error { return nil }, old); err != nil {
+		t.Fatal(err)
+	}
+	before, err := monotonicNowNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range flowIdentityEpochs + 1 {
+		if err := history.publish(5, nil, current); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := monotonicNowNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireFlowUID(t, history, 5, before, "original")
+	requireFlowUID(t, history, 5, after+1, "recreated")
+}
+
+func TestBufferedFlowsRetainEachCgroupsIdentityHistory(t *testing.T) {
+	history := &flowDecisionHistory{}
+	subjects := func(firstMirror, secondMirror string) map[uint64]telemetry.PodIdentity {
+		return map[uint64]telemetry.PodIdentity{
+			10: {UID: "stable", Namespace: "apps"},
+			11: {UID: firstMirror, Namespace: "apps"},
+			12: {UID: secondMirror, Namespace: "apps"},
+		}
+	}
+	if err := history.publish(5, func() error { return nil }, subjects("first", "second")); err != nil {
+		t.Fatal(err)
+	}
+	for _, update := range []map[uint64]telemetry.PodIdentity{
+		subjects("replacement", "second"),
+		subjects("replacement", "another"),
+		subjects("replacement", "latest"),
+	} {
+		if err := history.publish(5, nil, update); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// All three events were buffered at the beginning of the epoch. Only the
+	// second mirror changed twice and exhausted its own retained history.
+	for id, want := range map[uint64]string{10: "stable", 11: "first", 12: ""} {
+		identity := history.subject(flow.FlowEvent{PolicyEpoch: 5, CgroupID: id, KernelTimeNS: 1})
+		if identity.UID != want || excludeFlowSubject(identity, []string{"kube-system"}) != (want == "") {
+			t.Errorf("buffered flow for cgroup %d: got %+v, want UID %q", id, identity, want)
+		}
+	}
+}
+
 func TestRecoveredFlowEpochExcludesOldRingRecords(t *testing.T) {
 	before, err := monotonicNowNS()
 	if err != nil {

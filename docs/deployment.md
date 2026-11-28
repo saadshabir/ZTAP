@@ -46,11 +46,15 @@ filesystem is read-only.
 and mounts only the read-only cgroup hierarchy and `/run/ztap`. It authenticates
 the Node and local host-network Pod identities with the Kubernetes API and
 records the node socket namespace, supported cgroup parents, and verified
-IPv4 TCP API endpoints in an owner-only bootstrap file. The agent grants its
-exact verified container cgroup access only to those API endpoints before
-classification. There is no namespace-wide workload bypass. Static mirror
-identities also require an authenticated mirror hash and full runtime container
-ID. Keep both DaemonSets and their downward-API `POD_UID` environment values.
+IPv4 TCP API endpoints in an owner-only bootstrap file. With `--stay`, the
+initializer rechecks these facts every 30 seconds and atomically publishes
+each successful refresh. At startup the agent reads the latest verified peers
+and grants its exact container cgroup access to those API endpoints before
+classification. There is no namespace-wide workload bypass. For file- or
+web-hosted static Pods, the agent verifies the mirror and config hash against
+the runtime UID and uses the full container ID to locate its cgroup. The runtime
+UID can be a kubelet-generated hash or an explicit canonical UUID. Keep both
+DaemonSets and their downward-API `POD_UID` environment values.
 
 ## Preflight
 
@@ -437,8 +441,11 @@ curl http://127.0.0.1:9090/metrics
 Readiness is false during initial cache synchronization, dry-run, an apply
 failure, uncertain committed identity, or local quarantine. Controller readiness
 does not determine the lifetime of pinned enforcement. Unknown containers
-remain blocked while classification is pending. Existing containers retain the
-committed policy when the controller is unavailable.
+remain blocked while classification is pending. While running containers have
+unresolved cgroups, the agent retries reconciliation with exponential backoff
+from one second to one minute, even on a quiet cluster. Apply failures have
+their own backoff starting at one second. Existing containers
+retain the committed policy when the controller is unavailable.
 
 | `/readyz` reason | HTTP status | Meaning |
 | --- | --- | --- |
@@ -452,6 +459,9 @@ committed policy when the controller is unavailable.
 Useful metrics include `ztap_agent_ready`, `ztap_agent_enforcing`,
 `ztap_enforced_cgroups`, `ztap_compiled_rules`, `ztap_quarantined_cgroups`,
 `ztap_unresolved_running_containers`, and `ztap_active_policy_epoch`.
+`ztap_pod_start_classification_delay_seconds` measures the time from observing
+a running container to installing its classification. Cgroups already classified
+when the agent restarts contribute no new sample.
 `ztap_active_enforcement_generation{generation="..."}` identifies the compatible
 program generation, and
 `ztap_last_successful_reconciliation_timestamp_seconds` reports this controller's
@@ -526,7 +536,9 @@ epoch, cgroup ID, and raw event schema version. Policy epoch and cgroup ID are
 decimal strings for full unsigned 64-bit precision. A resolved subject has Pod
 UID, namespace, and name under `ztap.subject.k8s.*`. The subject is the workload
 whose cgroup made the decision, including the receiving Pod on ingress. The
-agent retains identity maps for eight recent committed epochs. A record with
+agent retains identities for eight recent committed epochs. Within each epoch,
+it keeps the two latest identities for each cgroup and uses kernel decision
+time to attribute buffered records across a mirror Pod recreation. A record with
 no verified subject identity keeps the raw cgroup ID when namespace exclusions
 are disabled. The `rule` reason identifies a compiled allow match.
 Kernel packet counters cover packet decisions before event rate limiting.

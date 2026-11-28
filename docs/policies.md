@@ -139,9 +139,9 @@ read YAML from standard input:
 
 A successful validation checks the file's supported shape, not live selector
 matches, Service addresses, cgroup resolution, or whether the node-wide
-compiled snapshot fits the engine. The offline decoder accepts policy
-metadata `name`, `namespace`, `labels`, and `annotations`; unknown fields,
-including server-generated metadata in exported objects, are rejected.
+compiled snapshot fits the engine. The offline decoder accepts standard
+Kubernetes metadata in exported policies, including `uid`, `resourceVersion`,
+and `managedFields`. It rejects unknown metadata fields.
 
 | Exit status | Meaning |
 | --- | --- |

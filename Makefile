@@ -98,7 +98,7 @@ generate:
 # source/binding pair is checked for reproducibility without comparing it to
 # the pre-Phase-5 bindings in HEAD.
 check-generated:
-	@ztap_generated_tmp="$$(mktemp -d)"; \
+	@set -eu; ztap_generated_tmp="$$(mktemp -d)"; \
 	trap 'rm -rf "$$ztap_generated_tmp"' EXIT; \
 	git diff --binary HEAD -- internal/enforcer/engine_bpfel.go internal/enforcer/engine_bpfeb.go > "$$ztap_generated_tmp/before.patch"; \
 	BPF2GO_CC="$(BPF2GO_CC)" GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) generate ./internal/enforcer/...; \
