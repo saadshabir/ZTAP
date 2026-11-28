@@ -3,12 +3,44 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/saadshabir/ZTAP/internal/enforcer"
 )
+
+func TestOversizeBootstrapRefreshKeepsPreviousRecord(t *testing.T) {
+	runDir := t.TempDir()
+	record := nodeBootstrap{Schema: 1, Node: "node-a"}
+	if err := writeNodeBootstrap(runDir, record); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(runDir, nodeBootstrapFile)
+	previous, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4096 {
+		containerID := fmt.Sprintf("%064x", i+1)
+		uid := fmt.Sprintf("11111111-2222-3333-4444-%012x", i+1)
+		record.HostNetwork = append(record.HostNetwork, enforcer.WorkloadIdentity{
+			CgroupID: uint64(i + 1), Device: 32, PodUID: uid, ContainerID: containerID,
+			Path: filepath.Join("kubepods.slice", "kubepods-pod"+strings.ReplaceAll(uid, "-", "_")+".slice", "cri-containerd-"+containerID+".scope"),
+		})
+	}
+	if err := writeNodeBootstrap(runDir, record); err == nil {
+		t.Fatal("published a record larger than the reader accepts")
+	}
+	current, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(previous, current) {
+		t.Fatalf("failed refresh did not preserve previous record: %v", err)
+	}
+}
 
 func TestNodeBootstrapRejectsUnsafeOrStaleRecordsBeforeRuntimeUse(t *testing.T) {
 	boot, err := nodeBootID()

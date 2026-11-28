@@ -4,9 +4,9 @@ set -euo pipefail
 output="${1:?usage: tools/measure-reconciliation.sh NEW_OUTPUT_DIRECTORY}"
 test "$(go env GOOS)" = linux
 test "$(id -u)" = 0
-test ! -e "$output" && test ! -L "$output"
-mkdir -p "$output"
-output="$(cd "$output" && pwd)"
+mkdir -p -- "$(dirname -- "$output")"
+mkdir -- "$output"
+output="$(cd -- "$output" && pwd)"
 export GOMAXPROCS="${GOMAXPROCS:-2}"
 export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 {

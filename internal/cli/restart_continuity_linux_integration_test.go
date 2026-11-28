@@ -113,7 +113,8 @@ func TestAgentContinuityOwnerHelper(t *testing.T) {
 		}
 		unavailable.Store(false)
 		if _, err := waitPhase5AgentMetrics(agent, func(metrics string) bool {
-			return phase5MetricEquals(metrics, "ztap_agent_ready", 1) && phase5MetricEquals(metrics, "ztap_active_policy_epoch", 1)
+			return phase5MetricEquals(metrics, "ztap_agent_ready", 1) && phase5MetricEquals(metrics, "ztap_active_policy_epoch", 1) &&
+				phase5MetricEquals(metrics, "ztap_pod_start_classification_delay_seconds_count", 0)
 		}, 20*time.Second); err != nil {
 			t.Fatal(err)
 		}

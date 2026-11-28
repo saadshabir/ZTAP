@@ -204,7 +204,7 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 		checkpoint: options.ObserveCheckpoint,
 		guard:      options.Guard, guardOwners: make(map[uint64]durableGuardOwner), guardLinks: make(map[uint64][3]link.Link), resolvePath: options.ResolveCgroupPath,
 	}
-	// No failure path unpins kernel state or rewrites its active configuration.
+	// On startup failure, close local descriptors and preserve live enforcement.
 	defer func() {
 		if resultErr != nil {
 			resultErr = errors.Join(resultErr, store.Close())
@@ -283,6 +283,11 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 		}
 	}()
 	if err := store.validatePinInventory(entries, spec); err != nil {
+		return nil, err
+	}
+	// An interrupted restart can leave the registry full. Reclaim unused
+	// generations after verifying every surviving subject and guard link.
+	if err := store.retirePrograms(links, candidates); err != nil {
 		return nil, err
 	}
 	// Register/pin the generation before any link can reference it. A crash
@@ -870,6 +875,10 @@ func (s *linuxEngineStore) validatePinInventory(entries []os.DirEntry, spec *ebp
 }
 
 func (s *linuxEngineStore) retirePrograms(active map[uint64]io.Closer, candidates map[uint64]*durableLinkPair) error {
+	// Only entries recovered from the previous registry are candidates.
+	if len(s.programs) == 0 && len(s.stalePrograms) == 0 {
+		return nil
+	}
 	used := make(map[ebpf.ProgramID]bool)
 	for _, handles := range s.guardLinks {
 		for _, handle := range handles {
@@ -881,17 +890,6 @@ func (s *linuxEngineStore) retirePrograms(active map[uint64]io.Closer, candidate
 				used[info.Program] = true
 			}
 		}
-	}
-	for _, program := range s.collection.Programs {
-		info, err := program.Info()
-		if err != nil {
-			return err
-		}
-		id, ok := info.ID()
-		if !ok {
-			return errors.New("new program has no kernel ID")
-		}
-		used[id] = true
 	}
 	pairs := make([]*durableLinkPair, 0, len(active)+len(candidates))
 	for _, handle := range active {

@@ -52,7 +52,8 @@ type nativeAgentHTTP struct {
 	lastDecisions       map[string]uint64
 	lastDrops           map[string]uint64
 	lastCleanupFailures uint64
-	classifiedCgroups   map[uint64]struct{}
+	// A pending sample retains its commit time. Zero means no sample is due.
+	classifiedCgroups map[uint64]time.Time
 }
 
 type nativeAgentHealthResponse struct {
@@ -105,7 +106,6 @@ func startNativeAgentHTTPWithListener(listen string, supplied net.Listener) (*na
 		slotCleanupFailures: prometheus.NewCounter(prometheus.CounterOpts{Name: "ztap_policy_slot_cleanup_failures_total", Help: "Policy slot cleanup failures observed by the engine"}),
 		lastDecisions:       make(map[string]uint64),
 		lastDrops:           make(map[string]uint64),
-		classifiedCgroups:   make(map[uint64]struct{}),
 	}
 	registry.MustRegister(agent.readyMetric)
 	registry.MustRegister(agent.enforcingMetric)
@@ -264,39 +264,42 @@ func (a *nativeAgentHTTP) recordResolutionTelemetry(unresolved int) {
 	a.stateMu.Unlock()
 }
 
+// Recovered classifications predate this process's first observations.
+func (a *nativeAgentHTTP) seedClassifications(recovered []uint64) {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	a.classifiedCgroups = make(map[uint64]time.Time, len(recovered))
+	for _, id := range recovered {
+		a.classifiedCgroups[id] = time.Time{}
+	}
+}
+
 // recordClassification observes the watcher gap for newly classified
-// cgroups. The applied subject set is tracked so policy updates do not count
-// an already classified container repeatedly; removing a subject retires its
-// state, allowing a later pod recreation to produce a new interval.
+// cgroups, including those without a selecting policy. A cgroup stays
+// classified across policy updates until it leaves the committed set.
 func (a *nativeAgentHTTP) recordClassification(observedAt map[uint64]time.Time, set policy.PolicySet, installedAt time.Time, dryRun bool) nativeClassificationReport {
 	if a == nil || dryRun {
 		return nativeClassificationReport{}
 	}
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
-	if a.classifiedCgroups == nil {
-		a.classifiedCgroups = make(map[uint64]struct{})
-	}
-	desired := make(map[uint64]struct{}, len(set.Subjects))
+	current := make(map[uint64]time.Time, len(set.ClassifiedCgroups))
 	report := nativeClassificationReport{}
-	for _, subject := range set.Subjects {
-		if subject.CgroupID == 0 {
+	for _, id := range set.ClassifiedCgroups {
+		if _, duplicate := current[id]; id == 0 || duplicate {
 			continue
 		}
-		desired[subject.CgroupID] = struct{}{}
-		if _, exists := a.classifiedCgroups[subject.CgroupID]; exists {
+		committedAt, exists := a.classifiedCgroups[id]
+		if !exists {
+			committedAt = installedAt
+		}
+		current[id] = committedAt
+		firstObserved := observedAt[id]
+		if committedAt.IsZero() || firstObserved.IsZero() {
 			continue
 		}
-		firstObserved, ok := observedAt[subject.CgroupID]
-		if !ok || firstObserved.IsZero() {
-			// Keep the subject eligible for a later sample. A complete
-			// reconciliation normally supplies this timestamp, but retaining
-			// the pending state avoids silently losing the delay if resolution
-			// and classification become observable on different iterations.
-			continue
-		}
-		a.classifiedCgroups[subject.CgroupID] = struct{}{}
-		delay := installedAt.Sub(firstObserved)
+		current[id] = time.Time{}
+		delay := committedAt.Sub(firstObserved)
 		if delay < 0 {
 			delay = 0
 		}
@@ -308,11 +311,7 @@ func (a *nativeAgentHTTP) recordClassification(observedAt map[uint64]time.Time, 
 			report.maxDelay = delay
 		}
 	}
-	for cgroupID := range a.classifiedCgroups {
-		if _, keep := desired[cgroupID]; !keep {
-			delete(a.classifiedCgroups, cgroupID)
-		}
-	}
+	a.classifiedCgroups = current
 	return report
 }
 

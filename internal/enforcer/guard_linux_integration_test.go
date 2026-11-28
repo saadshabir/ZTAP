@@ -176,6 +176,9 @@ func TestLinuxGuardCompatibleUpgradeCheckpointRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = replacement.Close() }()
+			if ids := replacement.ClassifiedCgroups(); len(ids) != 1 || ids[0] != knownID {
+				t.Fatalf("recovered classified cgroups = %v, want [%d]", ids, knownID)
+			}
 			generation, err := replacement.store.programGeneration()
 			if err != nil {
 				t.Fatal(err)
@@ -185,6 +188,73 @@ func TestLinuxGuardCompatibleUpgradeCheckpointRecovery(t *testing.T) {
 			}
 			t.Logf("guard-checkpoint-v2 checkpoint=%s outage_ms=1500 ingress_unknown=0 egress_unknown=0", checkpoint)
 		})
+	}
+}
+
+func TestLinuxGuardRestartFailuresKeepProgramRegistryBounded(t *testing.T) {
+	requireLinuxEBPFRoot(t)
+	parent := createSubCgroup(t, createTestCgroup(t), "kubepods.slice")
+	bootstrap := createSubCgroup(t, parent, "agent.scope")
+	workload := createSubCgroup(t, parent, "known.scope")
+	id := mustCgroupID(t, workload)
+	pins := createEngineTestBPFFSRoot(t)
+	options := productionGuardTestOptions(t, parent, bootstrap, pins, map[uint64]string{id: workload})
+	engine, err := NewLinuxEngine(t.Context(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{id},
+		Subjects: []policy.Subject{{CgroupID: id, Isolated: policy.DirectionIngress}}}
+	if err := engine.Apply(t.Context(), set); err != nil {
+		t.Fatal(err)
+	}
+	generationSize := len(engine.store.collection.Programs)
+	if err := engine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := ebpf.LoadPinnedMap(filepath.Join(pins, "ztap", programRegistryName), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = registry.Close() }()
+	countPrograms := func() int {
+		t.Helper()
+		var id uint32
+		var record durableProgram
+		count := 0
+		it := registry.Iterate()
+		for it.Next(&id, &record) {
+			count++
+		}
+		if err := it.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	// Subject links update before guard installation fails. The next attempt
+	// must retain the mixed live generations and retire every unused entry.
+	missingBootstrap := options
+	missingBootstrap.Guard = nil
+	for attempt := range 3 {
+		engine, err := NewLinuxEngine(t.Context(), missingBootstrap)
+		if err == nil {
+			_ = engine.Close()
+			t.Fatal("restart succeeded without guard configuration")
+		}
+		if !strings.Contains(err.Error(), "existing workload guard requires verified node bootstrap") {
+			t.Fatal(err)
+		}
+		if count := countPrograms(); count > 2*generationSize {
+			t.Fatalf("attempt %d retained %d programs, want at most %d", attempt+1, count, 2*generationSize)
+		}
+	}
+	engine, err = NewLinuxEngine(t.Context(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engine.Close() }()
+	if got := countPrograms(); got != generationSize {
+		t.Fatalf("corrected restart retained %d programs, want %d", got, generationSize)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -249,6 +250,45 @@ func TestNativeAgentReconciliationDoesNotPublishReadinessAfterCancellation(t *te
 	if ready || enforcing || reason != "starting" {
 		t.Fatalf("post-cancellation status = ready=%t enforcing=%t reason=%q, want unchanged starting state", ready, enforcing, reason)
 	}
+}
+
+func TestNativeAgentRetriesSuccessfulApplyUntilContainersResolve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var attempts atomic.Int32
+		reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+			telemetry := nativeSnapshotTelemetry{valid: true}
+			switch attempts.Add(1) {
+			case 1, 2, 4:
+				telemetry.unresolvedRunningContainers = 1
+			case 3:
+				return policy.CompileResult{}, 0, telemetry, errors.New("transient apply failure")
+			}
+			return policy.CompileResult{}, 0, telemetry, nil
+		}
+		go func() {
+			if err := runNativeAgentReconciliation(ctx, make(chan struct{}), nil, &nativeAgentHTTP{}, NativeAgentOptions{}, reconcile); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		for _, step := range []struct {
+			delay time.Duration
+			want  int32
+		}{
+			{time.Second, 2}, {2 * time.Second, 3}, // cgroup resolution backoff
+			{time.Second, 4},         // first apply retry
+			{4 * time.Second, 5},     // resume cgroup resolution backoff
+			{nativeAgentRetryMax, 5}, // all resolved
+		} {
+			time.Sleep(step.delay)
+			synctest.Wait()
+			if got := attempts.Load(); got != step.want {
+				t.Fatalf("after waiting %v: attempts = %d, want %d", step.delay, got, step.want)
+			}
+		}
+	})
 }
 
 func TestNativeAgentStatusErrorHonorsCancellation(t *testing.T) {
@@ -893,28 +933,39 @@ func TestNativeAgentReportsClassificationDelayAndUnresolvedContainers(t *testing
 	}()
 
 	installedAt := time.Now()
+	status.seedClassifications([]uint64{6})
 	status.recordResolutionTelemetry(2)
-	report := status.recordClassification(map[uint64]time.Time{
+	observed := map[uint64]time.Time{
+		6: installedAt.Add(-time.Minute),
 		7: installedAt.Add(-3 * time.Second),
 		8: installedAt.Add(-time.Second),
-	}, policy.PolicySet{Subjects: []policy.Subject{{CgroupID: 7}, {CgroupID: 8}}}, installedAt, false)
-	if report.count != 2 || report.maxDelay < 3*time.Second {
+	}
+	set := policy.PolicySet{ClassifiedCgroups: []uint64{6}}
+	if report := status.recordClassification(observed, set, installedAt, false); report.count != 0 {
+		t.Fatalf("recovered classification recorded a Pod start: %+v", report)
+	}
+	set.ClassifiedCgroups = []uint64{6, 7, 8}
+	report := status.recordClassification(observed, set, installedAt, false)
+	if report.count != 2 || report.maxDelay != 3*time.Second {
 		t.Fatalf("classification report = %+v, want two samples and a three-second maximum", report)
 	}
-	// A policy-only update keeps existing subjects classified and must not
-	// inflate the watcher-gap histogram.
-	report = status.recordClassification(map[uint64]time.Time{7: installedAt.Add(-10 * time.Second)}, policy.PolicySet{Subjects: []policy.Subject{{CgroupID: 7}, {CgroupID: 8}}}, installedAt, false)
-	if report.count != 0 {
-		t.Fatalf("repeat classification report = %+v, want no new samples", report)
+	// Select, deselect, then reselect a container that was already released.
+	for _, subjects := range [][]policy.Subject{{{CgroupID: 7}}, nil, {{CgroupID: 7}}} {
+		set.Subjects = subjects
+		report = status.recordClassification(observed, set, installedAt.Add(time.Hour), false)
+		if report.count != 0 {
+			t.Fatalf("policy-only change recorded a classification: %+v", report)
+		}
 	}
 	// If the resolver has not published an observation yet, keep the subject
 	// pending so the first later observation is still measured.
-	report = status.recordClassification(nil, policy.PolicySet{Subjects: []policy.Subject{{CgroupID: 9}}}, installedAt, false)
+	set = policy.PolicySet{ClassifiedCgroups: []uint64{9}}
+	report = status.recordClassification(nil, set, installedAt, false)
 	if report.count != 0 {
 		t.Fatalf("pending classification report = %+v, want no sample", report)
 	}
-	report = status.recordClassification(map[uint64]time.Time{9: installedAt.Add(-2 * time.Second)}, policy.PolicySet{Subjects: []policy.Subject{{CgroupID: 9}}}, installedAt, false)
-	if report.count != 1 || report.maxDelay < 2*time.Second {
+	report = status.recordClassification(map[uint64]time.Time{9: installedAt.Add(-2 * time.Second)}, set, installedAt.Add(time.Hour), false)
+	if report.count != 1 || report.maxDelay != 2*time.Second {
 		t.Fatalf("late classification report = %+v, want one two-second sample", report)
 	}
 

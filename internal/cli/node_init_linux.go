@@ -26,7 +26,10 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-const nodeBootstrapFile = "node-bootstrap.json"
+const (
+	nodeBootstrapFile     = "node-bootstrap.json"
+	maxNodeBootstrapBytes = 1 << 20
+)
 
 var kubernetesParentPaths = [...]string{"kubepods.slice", "kubelet.slice/kubelet-kubepods.slice"}
 
@@ -133,6 +136,7 @@ func initializeNodeBootstrap(ctx context.Context, client nativeCoreClient, confi
 	if err != nil {
 		return err
 	}
+	frontendCount := len(record.APIPeers)
 	for _, subset := range endpoints.Subsets {
 		for _, address := range subset.Addresses {
 			ip, err := netip.ParseAddr(address.IP)
@@ -147,9 +151,12 @@ func initializeNodeBootstrap(ctx context.Context, client nativeCoreClient, confi
 			}
 		}
 	}
+	if len(record.APIPeers) == frontendCount {
+		return errors.New("bootstrap requires a ready IPv4 TCP API backend")
+	}
 	slices.SortFunc(record.APIPeers, func(a, b netip.AddrPort) int { return a.Compare(b) })
 	record.APIPeers = slices.Compact(record.APIPeers)
-	if len(record.APIPeers) == 0 || len(record.APIPeers) > 32 {
+	if len(record.APIPeers) > 32 {
 		return errors.New("invalid bootstrap API endpoint inventory")
 	}
 	for i := range pods.Items {
@@ -199,12 +206,8 @@ func kubernetesCgroupParents(cgroupRoot string) ([]string, error) {
 }
 
 func bootstrapPodDirectories(root, uid string) ([]string, error) {
-	compact := strings.ReplaceAll(uid, "-", "")
-	if (len(uid) != 36 && len(uid) != 32) || len(compact) != 32 {
+	if !validRuntimePodUID(uid) {
 		return nil, errors.New("bootstrap requires a full canonical Pod UID")
-	}
-	if _, err := hex.DecodeString(compact); err != nil {
-		return nil, errors.New("invalid bootstrap Pod UID")
 	}
 	token := "pod" + strings.ReplaceAll(uid, "-", "_")
 	var directories []string
@@ -285,14 +288,14 @@ func scanBootstrapScopes(root, uid string) ([]enforcer.WorkloadIdentity, error) 
 // Bind the authenticated mirror annotations AND each full status container ID
 // before using that runtime path; an annotation alone cannot grant a bypass.
 func scanBootstrapHostNetworkIdentities(root string, pod *corev1.Pod) ([]enforcer.WorkloadIdentity, error) {
-	mirror := pod.Annotations["kubernetes.io/config.mirror"]
-	if mirror == "" {
-		return scanBootstrapPodIdentities(root, string(pod.UID))
+	runtimeUID, err := podRuntimeUID(pod)
+	if err != nil {
+		return nil, err
 	}
-	if pod.Annotations["kubernetes.io/config.source"] != "file" || pod.Annotations["kubernetes.io/config.hash"] != mirror || len(mirror) != 32 {
-		return nil, errors.New("inconsistent authenticated static Pod identity")
+	if _, mirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; !mirror {
+		return scanBootstrapPodIdentities(root, runtimeUID)
 	}
-	owners, err := scanBootstrapScopes(root, mirror)
+	owners, err := scanBootstrapScopes(root, runtimeUID)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +315,6 @@ func scanBootstrapHostNetworkIdentities(root string, pod *corev1.Pod) ([]enforce
 	var verified []enforcer.WorkloadIdentity
 	for _, owner := range owners {
 		if statusIDs[owner.ContainerID] {
-			owner.PodUID = string(pod.UID)
 			verified = append(verified, owner)
 			delete(statusIDs, owner.ContainerID)
 		}
@@ -359,6 +361,14 @@ func findBootstrapProcessIdentity(root, uid string) (enforcer.WorkloadIdentity, 
 }
 
 func writeNodeBootstrap(runDir string, record nodeBootstrap) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if len(data) > maxNodeBootstrapBytes {
+		return fmt.Errorf("node bootstrap record exceeds %d bytes", maxNodeBootstrapBytes)
+	}
 	fd, err := openLockDirectory(runDir, "node bootstrap")
 	if err != nil {
 		return err
@@ -371,7 +381,7 @@ func writeNodeBootstrap(runDir string, record nodeBootstrap) error {
 	}
 	defer func() { _ = unix.Unlinkat(fd, name, 0) }()
 	file := os.NewFile(uintptr(fileFD), name)
-	err = json.NewEncoder(file).Encode(record)
+	_, err = file.Write(data)
 	if err == nil {
 		err = file.Sync()
 	}
@@ -401,11 +411,13 @@ func loadNodeGuardBootstrap(runDir, root, node, podUID string) (*enforcer.Worklo
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Uid) != uint64(os.Geteuid()) || st.Mode&0o077 != 0 || st.Nlink != 1 || st.Size > 1024*1024 {
+	// Atomic refresh may unlink this descriptor's file after Openat.
+	// Additional hard links still indicate an unsafe bootstrap record.
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Uid) != uint64(os.Geteuid()) || st.Mode&0o077 != 0 || st.Nlink > 1 || st.Size > maxNodeBootstrapBytes {
 		return nil, errors.New("unsafe node bootstrap record")
 	}
 	var record nodeBootstrap
-	decoder := json.NewDecoder(io.LimitReader(file, 1024*1024))
+	decoder := json.NewDecoder(io.LimitReader(file, maxNodeBootstrapBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&record); err != nil {
 		return nil, err

@@ -88,17 +88,7 @@ func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *core
 			HostNetwork: pod.Spec.HostNetwork,
 		}
 		if local && !pod.Spec.HostNetwork {
-			containerIDs, _ := extractRunningContainerdIDs(pod)
-			qos := pod.Status.QOSClass
-			if qos == "" {
-				qos = corev1.PodQOSBurstable
-			}
-			for _, containerID := range containerIDs {
-				key := cgroupCacheKey{containerID: containerID, podUID: string(pod.UID), qos: qos}
-				activeContainers[key] = struct{}{}
-				r.observeRunningContainer(key, observedAt)
-			}
-			podCgroups, failure := r.resolvePodCgroupsCached(pod)
+			podCgroups, failure := r.resolvePodCgroupsCached(pod, observedAt, activeContainers)
 			resolved.CgroupResolutionFailure = failure
 			if running := runningContainerWithIDCount(pod); running > len(podCgroups) {
 				unresolvedRunning += running - len(podCgroups)
@@ -111,8 +101,8 @@ func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *core
 				seen[cgroup.ID] = struct{}{}
 				resolved.CgroupIDs = append(resolved.CgroupIDs, cgroup.ID)
 				path := filepath.Clean(cgroup.Path)
-				if previous, ok := cgroupPaths[cgroup.ID]; ok && previous != path {
-					return policy.ResolutionInput{}, fmt.Errorf("cgroup ID %d resolved to conflicting paths %q and %q", cgroup.ID, previous, path)
+				if _, claimed := cgroupPaths[cgroup.ID]; claimed {
+					return policy.ResolutionInput{}, fmt.Errorf("multiple Pods claim cgroup ID %d", cgroup.ID)
 				}
 				cgroupPaths[cgroup.ID] = path
 			}
@@ -263,7 +253,7 @@ func (r *k8sSubjectResolver) publishWorkloadSnapshot(paths map[uint64]string, ac
 			return err
 		}
 		identity := enforcer.WorkloadIdentity{CgroupID: cached.value.ID, Device: cached.identity.device,
-			PodUID: key.podUID, ContainerID: key.containerID, Path: relative}
+			PodUID: key.runtimeUID, ContainerID: key.containerID, Path: relative}
 		if previous, exists := identities[identity.CgroupID]; exists && previous != identity {
 			return fmt.Errorf("cgroup ID %d resolved to conflicting workload identities", identity.CgroupID)
 		}

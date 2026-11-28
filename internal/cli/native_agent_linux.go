@@ -133,6 +133,7 @@ func runNativeKubernetesAgent(ctx context.Context, client nativeKubernetesClient
 			return fmt.Errorf("create linux enforcement engine: %w", err)
 		}
 		engine = linuxEngine
+		status.seedClassifications(linuxEngine.ClassifiedCgroups())
 	}
 	var stopFlows func()
 	defer func() {
@@ -275,11 +276,10 @@ func runNativeAgentReconciliation(ctx context.Context, dirty <-chan struct{}, st
 
 	var retryTimer *time.Timer
 	var retryC <-chan time.Time
-	retryDelay := time.Duration(0)
-	scheduleRetry := func() {
-		retryDelay = nextNativeAgentRetryDelay(retryDelay)
+	var applyRetryDelay, resolutionRetryDelay time.Duration
+	scheduleRetry := func(delay time.Duration) {
 		if retryTimer == nil {
-			retryTimer = time.NewTimer(retryDelay)
+			retryTimer = time.NewTimer(delay)
 			retryC = retryTimer.C
 			return
 		}
@@ -289,7 +289,7 @@ func runNativeAgentReconciliation(ctx context.Context, dirty <-chan struct{}, st
 			default:
 			}
 		}
-		retryTimer.Reset(retryDelay)
+		retryTimer.Reset(delay)
 	}
 	stopRetry := func() {
 		if retryTimer != nil {
@@ -302,7 +302,6 @@ func runNativeAgentReconciliation(ctx context.Context, dirty <-chan struct{}, st
 			retryTimer = nil
 		}
 		retryC = nil
-		retryDelay = 0
 	}
 	defer stopRetry()
 
@@ -332,14 +331,22 @@ func runNativeAgentReconciliation(ctx context.Context, dirty <-chan struct{}, st
 			}
 			status.markApplyFailure()
 			logNativeReconcileFailure(options, operationID, observedPolicies, reconcileDuration, result, telemetry.unresolvedRunningContainers, err, false, diagnosticState)
-			scheduleRetry()
+			applyRetryDelay = nextNativeAgentRetryDelay(applyRetryDelay)
+			scheduleRetry(applyRetryDelay)
 			return nil
 		}
 
 		if ctx.Err() != nil {
 			return nil
 		}
-		stopRetry()
+		applyRetryDelay = 0
+		if telemetry.unresolvedRunningContainers > 0 {
+			resolutionRetryDelay = nextNativeAgentRetryDelay(resolutionRetryDelay)
+			scheduleRetry(resolutionRetryDelay)
+		} else {
+			resolutionRetryDelay = 0
+			stopRetry()
+		}
 		status.markApplied(result, options.DryRun)
 		classification := status.recordClassification(telemetry.classificationObservedAt, result.PolicySet, time.Now(), options.DryRun)
 		status.refreshEngineMetrics()

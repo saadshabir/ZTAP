@@ -1123,6 +1123,79 @@ func TestBuildResolutionSnapshotTreatsRunningContainerWithoutIDAsPending(t *test
 	}
 }
 
+func TestStaticPodResolutionBindsMirrorHashAndRunningContainerID(t *testing.T) {
+	for _, source := range []string{"file", "http"} {
+		for _, uid := range []string{strings.Repeat("a", 32), "ab123456-1234-abcd-9876-1234567890ab"} {
+			t.Run(source+"/"+uid, func(t *testing.T) {
+				testStaticPodResolution(t, source, uid)
+			})
+		}
+	}
+}
+
+func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
+	t.Helper()
+	root := t.TempDir()
+	resolver := newK8sSubjectResolver(root)
+	id := strings.Repeat("b", 64)
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "static", Namespace: "default", UID: "2b6a3c84-291d-4c16-9ca1-709384c3a4b2",
+			Annotations: map[string]string{corev1.MirrorPodAnnotationKey: runtimeUID, staticPodConfigHash: runtimeUID, staticPodConfigSource: source}},
+		Spec: corev1.PodSpec{NodeName: "node-a"},
+		Status: corev1.PodStatus{QOSClass: corev1.PodQOSGuaranteed, PodIP: "10.0.0.1", ContainerStatuses: []corev1.ContainerStatus{{
+			ContainerID: "containerd://" + id, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}},
+	}
+	path := filepath.Join("kubepods.slice", "kubepods-pod"+strings.ReplaceAll(runtimeUID, "-", "_")+".slice", "cri-containerd-"+id+".scope")
+	if err := os.MkdirAll(filepath.Join(root, path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: pod.Spec.NodeName},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.1"}}}}
+	build := func() policy.ResolutionInput {
+		t.Helper()
+		input, err := resolver.BuildResolutionSnapshot(node.Name, node, []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}}}, []corev1.Pod{pod})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return input
+	}
+	rule := policy.NativeNetworkPolicy{Kind: policy.NativeNetworkPolicyKind, APIVersion: policy.NativeNetworkPolicyAPIVersion,
+		Metadata: &policy.NativeObjectMeta{Name: "isolate", Namespace: pod.Namespace},
+		Spec:     &policy.NativeNetworkPolicySpec{PodSelector: &policy.NativeLabelSelector{}}}
+	engine := &snapshotCapturingEngine{}
+	result, err := enforcer.ReconcileNativePolicySnapshot(t.Context(), engine, []policy.NativeNetworkPolicy{rule}, build())
+	if err != nil || len(result.Rejected) != 0 || len(engine.set.Subjects) != 1 {
+		t.Fatalf("apply selected static Pod: subjects=%v rejected=%v err=%v", engine.set.Subjects, result.Rejected, err)
+	}
+	owner, err := resolver.ResolveWorkloadIdentity(t.Context(), engine.set.Subjects[0].CgroupID)
+	if err != nil || owner.PodUID != runtimeUID || owner.Path != path || owner.ContainerID != id {
+		t.Fatalf("static Pod owner = %+v, err=%v", owner, err)
+	}
+	original := pod.DeepCopy()
+	pod.UID = "83e0473b-9adc-488c-af12-616f90ff072f"
+	snapshot := build()
+	if got := flowSubjects(snapshot.Pods)[owner.CgroupID].UID; got != string(pod.UID) {
+		t.Fatalf("recreated mirror attribution UID = %q, want %q", got, pod.UID)
+	}
+	if err := resolver.ValidateWorkloadIdentity(t.Context(), owner); err != nil {
+		t.Fatalf("mirror recreation invalidated committed runtime owner: %v", err)
+	}
+	if _, err := resolver.BuildResolutionSnapshot(node.Name, node, nil, []corev1.Pod{*original, pod}); err == nil {
+		t.Fatal("accepted two mirror objects claiming the same cgroup")
+	}
+	// Recheck the annotations even on a cache hit for the same API UID.
+	pod.Annotations[staticPodConfigSource] = "api"
+	if got := build().Pods[0]; len(got.CgroupIDs) != 0 || got.CgroupResolutionFailure != policy.CgroupResolutionFailureNotFound {
+		t.Fatalf("inconsistent mirror reused cached identity: %+v", got)
+	}
+	pod.Annotations[staticPodConfigSource] = source
+	pod.Status.ContainerStatuses[0].ContainerID = "containerd://" + strings.Repeat("c", 64)
+	if got := build().Pods[0]; len(got.CgroupIDs) != 0 || got.CgroupResolutionFailure != policy.CgroupResolutionFailureNotFound {
+		t.Fatalf("mirror hash selected a different container: %+v", got)
+	}
+}
+
 func TestExtractRunningContainerdIDsIsStrictAndIgnoresCompletedContainers(t *testing.T) {
 	validID := strings.Repeat("c", 64)
 	pod := &corev1.Pod{Status: corev1.PodStatus{
@@ -1185,7 +1258,7 @@ func TestExtractRunningContainerdIDsRejectsNilPod(t *testing.T) {
 		t.Fatalf("nil pod IDs=%v failure=%d, want no IDs and not-found failure", ids, failure)
 	}
 	resolver := newK8sSubjectResolver(t.TempDir())
-	if cgroups, failure := resolver.resolvePodCgroupsCached(nil); len(cgroups) != 0 || failure != policy.CgroupResolutionFailureNotFound {
+	if cgroups, failure := resolver.resolvePodCgroupsCached(nil, time.Now(), nil); len(cgroups) != 0 || failure != policy.CgroupResolutionFailureNotFound {
 		t.Fatalf("nil pod cgroups=%v failure=%d, want no cgroups and not-found failure", cgroups, failure)
 	}
 }
@@ -1195,10 +1268,7 @@ func TestFindContainerCgroupPathRequiresExactContainerdSystemdLayout(t *testing.
 	containerID := strings.Repeat("f", 64)
 	podUID := types.UID("2b6a3c84-291d-4c16-9ca1-709384c3a4b2")
 	uidToken := strings.ReplaceAll(string(podUID), "-", "_")
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "api", UID: podUID},
-		Status:     corev1.PodStatus{QOSClass: corev1.PodQOSBurstable},
-	}
+	key := cgroupCacheKey{runtimeUID: string(podUID), containerID: containerID, qos: corev1.PodQOSBurstable}
 
 	legacyPaths := []string{
 		filepath.Join(cgroupRoot, "kubepods", "burstable", "pod"+uidToken, containerID),
@@ -1215,7 +1285,7 @@ func TestFindContainerCgroupPathRequiresExactContainerdSystemdLayout(t *testing.
 			t.Fatalf("create unsupported cgroup fixture: %v", err)
 		}
 	}
-	if path, err := findContainerCgroupPath(cgroupRoot, pod, containerID); err == nil {
+	if path, err := findContainerCgroupPath(cgroupRoot, key); err == nil {
 		t.Fatalf("findContainerCgroupPath accepted fallback layout %q", path)
 	}
 
@@ -1229,7 +1299,7 @@ func TestFindContainerCgroupPathRequiresExactContainerdSystemdLayout(t *testing.
 	if err := os.MkdirAll(want, 0o755); err != nil {
 		t.Fatalf("create exact cgroup fixture: %v", err)
 	}
-	if got, err := findContainerCgroupPath(cgroupRoot, pod, containerID); err != nil || got != want {
+	if got, err := findContainerCgroupPath(cgroupRoot, key); err != nil || got != want {
 		t.Fatalf("findContainerCgroupPath = %q, %v; want %q", got, err, want)
 	}
 	if err := os.RemoveAll(want); err != nil {
@@ -1246,7 +1316,7 @@ func TestFindContainerCgroupPathRequiresExactContainerdSystemdLayout(t *testing.
 	if err := os.MkdirAll(kubeletWant, 0o755); err != nil {
 		t.Fatalf("create kubelet-scoped exact cgroup fixture: %v", err)
 	}
-	if got, err := findContainerCgroupPath(cgroupRoot, pod, containerID); err != nil || got != kubeletWant {
+	if got, err := findContainerCgroupPath(cgroupRoot, key); err != nil || got != kubeletWant {
 		t.Fatalf("findContainerCgroupPath = %q, %v; want %q", got, err, kubeletWant)
 	}
 	if err := os.RemoveAll(kubeletWant); err != nil {
@@ -1256,20 +1326,24 @@ func TestFindContainerCgroupPathRequiresExactContainerdSystemdLayout(t *testing.
 	if err := os.Symlink(outside, kubeletWant); err != nil {
 		t.Fatalf("create outside cgroup symlink: %v", err)
 	}
-	if got, err := findContainerCgroupPath(cgroupRoot, pod, containerID); err == nil {
+	if got, err := findContainerCgroupPath(cgroupRoot, key); err == nil {
 		t.Fatalf("findContainerCgroupPath accepted path outside root %q", got)
 	}
 }
 
-func TestFindContainerCgroupPathRejectsIncompletePodIdentity(t *testing.T) {
-	cgroupRoot := t.TempDir()
-	containerID := strings.Repeat("a", 64)
-
-	if path, err := findContainerCgroupPath(cgroupRoot, nil, containerID); err == nil {
-		t.Fatalf("findContainerCgroupPath accepted nil pod and returned %q", path)
+func TestPodRuntimeUIDRejectsIncompletePodIdentity(t *testing.T) {
+	for _, pod := range []*corev1.Pod{nil, {}} {
+		if uid, err := podRuntimeUID(pod); err == nil {
+			t.Fatalf("podRuntimeUID accepted incomplete Pod identity as %q", uid)
+		}
 	}
-	if path, err := findContainerCgroupPath(cgroupRoot, &corev1.Pod{}, containerID); err == nil {
-		t.Fatalf("findContainerCgroupPath accepted pod without UID and returned %q", path)
+	for _, uid := range []string{"", strings.Repeat("g", 32), "abcd-12345678-abcd-9876-1234567890ab", strings.Repeat("a", 31) + "/"} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "api-uid", Annotations: map[string]string{
+			staticPodConfigSource: "http", staticPodConfigHash: uid, corev1.MirrorPodAnnotationKey: uid,
+		}}}
+		if got, err := podRuntimeUID(pod); err == nil {
+			t.Fatalf("podRuntimeUID accepted malformed static UID %q as %q", uid, got)
+		}
 	}
 }
 
