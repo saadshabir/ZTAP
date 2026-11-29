@@ -174,8 +174,8 @@ export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
 export GITHUB_ENV="$RUNNER_TEMP/github-env"
 ZTAP_KIND_MULTI_NODE=1 bash .github/scripts/create-kind-cluster.sh
 make docker VERSION=dev
-docker pull busybox:1.36.1
-kind load docker-image ztap:dev busybox:1.36.1 --name ztap
+bash .github/scripts/build-churnprobe-image.sh
+kind load docker-image ztap:dev ztap-churnprobe:test --name ztap
 bash .github/scripts/disable-kindnet-policy.sh
 export ZTAP_KINDNET_NETWORKPOLICY_DISABLED=1
 bash .github/scripts/install-kind-agent.sh
