@@ -34,7 +34,6 @@ for node in "$node_a" "$node_b"; do
     | if length == 1 then .[0].metadata.name else error("agent missing or ambiguous") end')"
   printf '%s %s\n' "$node" "$agent" >> "$evidence/agents.txt"
 done
-CGO_ENABLED=0 GOOS=linux GOARCH="${ZTAP_TEST_ARCH:-amd64}" go build -o "$RUNNER_TEMP/ztap-churnprobe" ./tools/churnprobe
 pids=()
 writer_pid=
 # shellcheck disable=SC2317,SC2329
@@ -104,30 +103,27 @@ spec:
   tolerations: [{operator: Exists}]
   containers:
     - name: endpoint
-      image: busybox:1.36.1
-      imagePullPolicy: IfNotPresent
-      command: [sh, -c, 'while [ ! -x /tmp/churnprobe ]; do sleep 1; done; exec /tmp/churnprobe -mode=serve']
+      image: ztap-churnprobe:test
+      imagePullPolicy: Never
+      command: [/usr/local/bin/churnprobe, -mode=serve]
       env:
         - name: POD_IP
           valueFrom:
             fieldRef: {fieldPath: status.podIP}
       readinessProbe:
         exec:
-          command: [sh, -c, '/tmp/churnprobe -address="\$POD_IP:8080"']
+          command: [sh, -c, '/usr/local/bin/churnprobe -address="\$POD_IP:8080"']
         periodSeconds: 1
       securityContext:
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
 YAML
-  kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Running "pod/$pod" --timeout=120s
-  kubectl cp "$RUNNER_TEMP/ztap-churnprobe" "$ns/$pod:/tmp/churnprobe"
-  kubectl -n "$ns" exec "$pod" -- chmod 0755 /tmp/churnprobe
   kubectl -n "$ns" wait --for=condition=Ready "pod/$pod" --timeout=120s
   # Prove the denied control port has a live listener, using the self-IP
   # exception rather than mistaking a missing listener for policy enforcement.
   local pod_ip
   pod_ip="$(ip_of "$ns" "$pod")"
-  kubectl -n "$ns" exec "$pod" -- /tmp/churnprobe -address="$pod_ip:8081"
+  kubectl -n "$ns" exec "$pod" -- /usr/local/bin/churnprobe -address="$pod_ip:8081"
   kubectl -n "$ns" get pod "$pod" -o json | jq -c '{namespace:.metadata.namespace,pod:.metadata.name,uid:.metadata.uid,ip:.status.podIP,node:.spec.nodeName}' >> "$evidence/pods.jsonl"
 }
 ip_of() { kubectl -n "$1" get pod "$2" -o jsonpath='{.status.podIP}'; }
@@ -135,7 +131,7 @@ fresh() {
   local ns="$1" pod="$2" ip="$3" expectation="$4"
   local args=()
   if [ "$expectation" = denied ]; then args+=(-deny); fi
-  timeout 5s kubectl -n "$ns" exec "$pod" -- /tmp/churnprobe -address="$ip:8080" ${args[@]+"${args[@]}"}
+  timeout 5s kubectl -n "$ns" exec "$pod" -- /usr/local/bin/churnprobe -address="$ip:8080" ${args[@]+"${args[@]}"}
 }
 # Require three successive results in both directions after each mutation.
 wait_pair() {
@@ -171,7 +167,7 @@ done
 test "$attempt" -lt 30
 start_stream() {
   local ns="$1" ip="$2" name="$3"
-  kubectl -n "$ns" exec endpoint -- /tmp/churnprobe -mode=stream \
+  kubectl -n "$ns" exec endpoint -- /usr/local/bin/churnprobe -mode=stream \
     -address="$ip:8080" -denied-address="$ip:8081" -duration=15m -max-gap=5s \
     -stop-file=/tmp/churn.stop -revoking-file=/tmp/churn.revoking -revoke-file=/tmp/churn.revoked \
     > "$evidence/stream-$name.jsonl" 2> "$evidence/stream-$name.err" &
@@ -183,7 +179,7 @@ start_stream ztap-churn-b "$ip_a" b-to-a
 stream_b_pid="${pids[${#pids[@]}-1]}"
 churn_wait_probe_ready "$evidence/stream-a-to-b.jsonl" "$stream_a_pid"
 churn_wait_probe_ready "$evidence/stream-b-to-a.jsonl" "$stream_b_pid"
-kubectl -n ztap-churn-a exec endpoint -- /tmp/churnprobe -mode=reply-state \
+kubectl -n ztap-churn-a exec endpoint -- /usr/local/bin/churnprobe -mode=reply-state \
   -address="$ip_b:8080" -changed-file=/tmp/churn.changed -duration=1m -max-gap=5s \
   > "$evidence/reply-state.jsonl" 2> "$evidence/reply-state.err" &
 reply_pid=$!

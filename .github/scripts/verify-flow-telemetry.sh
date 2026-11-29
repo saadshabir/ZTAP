@@ -42,27 +42,23 @@ spec:
   tolerations: [{operator: Exists}]
   containers:
     - name: endpoint
-      image: busybox:1.36.1
-      command: [sh, -c, 'while [ ! -x /tmp/churnprobe ]; do sleep 1; done; exec /tmp/churnprobe -mode=serve-flow']
+      image: ztap-churnprobe:test
+      imagePullPolicy: Never
+      command: [/usr/local/bin/churnprobe, -mode=serve-flow]
       env:
         - name: POD_IP
           valueFrom:
             fieldRef: {fieldPath: status.podIP}
       readinessProbe:
         exec:
-          command: [sh, -c, '/tmp/churnprobe -address="\$POD_IP:8080"']
+          command: [sh, -c, '/usr/local/bin/churnprobe -address="\$POD_IP:8080"']
         periodSeconds: 1
       securityContext:
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
 YAML
 done
-probe="$RUNNER_TEMP/ztap-flow-churnprobe"
-CGO_ENABLED=0 GOOS=linux GOARCH="${ZTAP_TEST_ARCH:-amd64}" go build -o "$probe" ./tools/churnprobe
 for role in client server; do
-  kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Running "pod/$role" --timeout=120s
-  kubectl -n "$ns" cp "$probe" "$role:/tmp/churnprobe"
-  kubectl -n "$ns" exec "$role" -- chmod 0755 /tmp/churnprobe
   kubectl -n "$ns" wait --for=condition=Ready "pod/$role" --timeout=120s
 done
 
@@ -83,7 +79,7 @@ kubectl get nodes -o json | jq '[.items[] | {name: .metadata.name, kernel: .stat
 fresh() {
   local port="$1"
   shift
-  timeout 5s kubectl -n "$ns" exec client -- /tmp/churnprobe -address="$server_ip:$port" "$@"
+  timeout 5s kubectl -n "$ns" exec client -- /usr/local/bin/churnprobe -address="$server_ip:$port" "$@"
 }
 
 probe_denied() {
@@ -183,7 +179,7 @@ measure() {
   after="$(now_ns)"
   begin="$(now_ns)"
   cpu_before="$(metric "$metrics_a" process_cpu_seconds_total)"
-  timeout 30s kubectl -n "$ns" exec client -- /tmp/churnprobe -mode=measure-flow \
+  timeout 30s kubectl -n "$ns" exec client -- /usr/local/bin/churnprobe -mode=measure-flow \
     -address="$server_ip:8081" -duration=3s > "$evidence/traffic-$phase.json"
   cpu_after="$(metric "$metrics_a" process_cpu_seconds_total)"
   end="$(now_ns)"
@@ -347,7 +343,7 @@ set_policy egress allow
 set_policy ingress allow
 forward_agents
 # Wait for both directions to enforce before measuring an export-disabled baseline.
-kubectl -n "$ns" exec server -- /tmp/churnprobe -address="$server_ip:8080"
+kubectl -n "$ns" exec server -- /usr/local/bin/churnprobe -address="$server_ip:8080"
 require_traffic
 
 # Selecting the agent for egress makes its own OTLP traffic produce decisions.
