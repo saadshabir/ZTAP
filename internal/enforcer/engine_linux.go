@@ -677,110 +677,55 @@ func (s *linuxEngineStore) ClearSlot(slot uint32) error {
 	if slot > 1 {
 		return fmt.Errorf("policy slot %d is outside 0..1", slot)
 	}
-	var clearErrors []error
-	if err := clearClassifiedMap(s.maps["workload_class"], slot); err != nil {
-		clearErrors = append(clearErrors, err)
-	}
-	if err := clearSubjectMap(s.maps["subject_state"], slot); err != nil {
-		clearErrors = append(clearErrors, err)
-	}
+	a, b := s.slotCounts[0], s.slotCounts[1]
+	subjectInSlot := func(key subjectStateKey) bool { return key.Slot == slot }
+	classErr := clearSlotMap[uint8](s.maps["workload_class"], "workload_class", a.classified+b.classified, subjectInSlot)
+	subjectErr := clearSlotMap[subjectStateValue](s.maps["subject_state"], "subject_state", a.subjects+b.subjects, subjectInSlot)
 	s.ObserveCheckpoint("slot-subjects-cleared")
-	if err := clearNodeMap(s.maps["node_bypass"], slot); err != nil {
-		clearErrors = append(clearErrors, err)
-	}
-	if err := clearSelfMap(s.maps["self_bypass"], slot); err != nil {
-		clearErrors = append(clearErrors, err)
-	}
-	if err := clearRuleMap(s.maps["policy_rules"], slot, s.slotCounts[0].rules+s.slotCounts[1].rules); err != nil {
-		clearErrors = append(clearErrors, err)
-	}
-	if err := errors.Join(clearErrors...); err != nil {
+	nodeErr := clearSlotMap[uint8](s.maps["node_bypass"], "node_bypass", a.nodes+b.nodes, func(key nodeBypassKey) bool { return key.Slot == slot })
+	selfErr := clearSlotMap[uint8](s.maps["self_bypass"], "self_bypass", a.self+b.self, func(key selfBypassKey) bool { return key.Slot == slot })
+	ruleErr := clearSlotMap[uint8](s.maps["policy_rules"], "policy_rules", a.rules+b.rules, func(key policyRuleKey) bool { return key.Meta>>31 == slot })
+	if err := errors.Join(classErr, subjectErr, nodeErr, selfErr, ruleErr); err != nil {
 		return fmt.Errorf("clear policy slot %d: %w", slot, err)
 	}
 	s.slotCounts[slot] = slotMapCounts{}
 	return s.pruneUnreferencedOwners()
 }
 
-func clearSubjectMap(m *ebpf.Map, slot uint32) error {
-	var keys []subjectStateKey
-	iter := m.Iterate()
-	var key subjectStateKey
-	var value subjectStateValue
-	for iter.Next(&key, &value) {
-		if key.Slot == slot {
-			keys = append(keys, key)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate subject_state: %w", err)
-	}
-	return deleteMapKeys(m, "subject_state", keys)
-}
-
-func clearNodeMap(m *ebpf.Map, slot uint32) error {
-	var keys []nodeBypassKey
-	iter := m.Iterate()
-	var key nodeBypassKey
-	var value uint8
-	for iter.Next(&key, &value) {
-		if key.Slot == slot {
-			keys = append(keys, key)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate node_bypass: %w", err)
-	}
-	return deleteMapKeys(m, "node_bypass", keys)
-}
-
-func clearSelfMap(m *ebpf.Map, slot uint32) error {
-	var keys []selfBypassKey
-	iter := m.Iterate()
-	var key selfBypassKey
-	var value uint8
-	for iter.Next(&key, &value) {
-		if key.Slot == slot {
-			keys = append(keys, key)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate self_bypass: %w", err)
-	}
-	return deleteMapKeys(m, "self_bypass", keys)
-}
-
-func clearRuleMap(m *ebpf.Map, slot uint32, ruleCount int) error {
-	// Both slots share the trie. Complete the scan before deleting any keys
-	// so the cursor stays valid and only the requested slot is modified.
-	if ruleCount >= policyRuleBatchMin {
-		keys, err := lookupRuleSlotBatch(m, slot)
+// Both slots share each map. Finish enumerating before deleting, so the
+// cursor remains valid and a failed scan leaves the active slot untouched.
+func clearSlotMap[V, K any](m *ebpf.Map, name string, count int, inSlot func(K) bool) error {
+	if count >= policyRuleBatchMin {
+		keys, err := lookupSlotBatch[V](m, inSlot)
 		if err == nil {
-			return deleteRuleKeys(m, keys)
+			return deleteSlotKeys(m, name, keys)
 		}
-		if !policyBatchUnsupported(err) {
-			return fmt.Errorf("scan policy_rules: %w", err)
+		// A hash bucket larger than a batch cannot be read with this cursor.
+		// Restart from the beginning using the scalar iterator.
+		if !policyBatchUnsupported(err) && !errors.Is(err, unix.ENOSPC) {
+			return fmt.Errorf("scan %s: %w", name, err)
 		}
 	}
-	var keys []policyRuleKey
+	var keys []K
 	iter := m.Iterate()
-	var key policyRuleKey
-	var value uint8
+	var key K
+	var value V
 	for iter.Next(&key, &value) {
-		if key.Meta>>31 == slot {
+		if inSlot(key) {
 			keys = append(keys, key)
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate policy_rules: %w", err)
+		return fmt.Errorf("iterate %s: %w", name, err)
 	}
-	return deleteRuleKeys(m, keys)
+	return deleteSlotKeys(m, name, keys)
 }
 
-func lookupRuleSlotBatch(m *ebpf.Map, slot uint32) ([]policyRuleKey, error) {
+func lookupSlotBatch[V, K any](m *ebpf.Map, inSlot func(K) bool) ([]K, error) {
 	var cursor ebpf.MapBatchCursor
-	var keys [policyRuleBatchSize]policyRuleKey
-	var values [policyRuleBatchSize]uint8
-	var matches []policyRuleKey
+	var keys [policyRuleBatchSize]K
+	var values [policyRuleBatchSize]V
+	var matches []K
 	for {
 		count, err := m.BatchLookup(&cursor, keys[:], values[:], nil)
 		done := errors.Is(err, ebpf.ErrKeyNotExist)
@@ -788,7 +733,7 @@ func lookupRuleSlotBatch(m *ebpf.Map, slot uint32) ([]policyRuleKey, error) {
 			return nil, err
 		}
 		for _, key := range keys[:count] {
-			if key.Meta>>31 == slot {
+			if inSlot(key) {
 				matches = append(matches, key)
 			}
 		}
@@ -801,7 +746,7 @@ func lookupRuleSlotBatch(m *ebpf.Map, slot uint32) ([]policyRuleKey, error) {
 	}
 }
 
-func deleteRuleKeys(m *ebpf.Map, keys []policyRuleKey) error {
+func deleteSlotKeys[K any](m *ebpf.Map, name string, keys []K) error {
 	for len(keys) >= policyRuleBatchMin {
 		size := min(len(keys), policyRuleBatchSize)
 		deleted, err := m.BatchDelete(keys[:size], nil)
@@ -809,14 +754,14 @@ func deleteRuleKeys(m *ebpf.Map, keys []policyRuleKey) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("delete policy rules (batch reported %d/%d): %w", deleted, size, err)
+			return fmt.Errorf("delete %s (batch reported %d/%d): %w", name, deleted, size, err)
 		}
 		if deleted != size {
-			return fmt.Errorf("delete policy rules: incomplete batch %d/%d", deleted, size)
+			return fmt.Errorf("delete %s: incomplete batch %d/%d", name, deleted, size)
 		}
 		keys = keys[size:]
 	}
-	return deleteMapKeys(m, "policy_rules", keys)
+	return deleteMapKeys(m, name, keys)
 }
 
 func deleteMapKeys[T any](m *ebpf.Map, name string, keys []T) error {

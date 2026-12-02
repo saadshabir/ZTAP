@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"testing"
 )
 
@@ -48,6 +49,45 @@ func BenchmarkCompileReferenceFixture(b *testing.B) {
 		}
 		if len(result.PolicySet.Subjects) != referenceFixtureSubjects || len(result.PolicySet.Rules) != referenceFixtureRules {
 			b.Fatalf("compiled shape = %d subjects/%d rules, want %d/%d", len(result.PolicySet.Subjects), len(result.PolicySet.Rules), referenceFixtureSubjects, referenceFixtureRules)
+		}
+	}
+}
+
+// Only 25 of the 5,000 Pods are in the policy's namespace. The selector
+// references one shared label. Two unrelated labels have unique values per Pod.
+func BenchmarkCompileNamespaceSelector(b *testing.B) {
+	const localPods = 25
+	policies := []NativeNetworkPolicy{
+		nativePolicy("default", "one-policy", map[string]string{"app": "api"}, []string{"Ingress"}, nil, nil),
+	}
+	input := ResolutionInput{
+		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.1")},
+		Namespaces: []ResolvedNamespace{{Name: "default"}, {Name: "other"}},
+	}
+	for i := range 5000 {
+		name := fmt.Sprintf("pod-%05d", i)
+		pod := ResolvedPod{
+			Name: name, Namespace: "other",
+			Labels: map[string]string{
+				"app": "api", "component": "server", "version": "1.0", "environment": "prod", "team": "platform",
+				"pod-name": name, "pod-index": strconv.Itoa(i), "part-of": "service", "managed-by": "controller", "track": "stable",
+			},
+		}
+		if i < localPods {
+			pod.Namespace = "default"
+			pod.Local = true
+			pod.CgroupIDs = []uint64{uint64(i + 1)}
+		}
+		input.Pods = append(input.Pods, pod)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		result, err := CompileNativePolicies(policies, input)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(result.PolicySet.Subjects) != localPods || len(result.Rejected) != 0 {
+			b.Fatalf("got %d subjects and %d rejections", len(result.PolicySet.Subjects), len(result.Rejected))
 		}
 	}
 }
