@@ -30,7 +30,7 @@ type LinuxReader struct {
 func (r *LinuxReader) SetDropObserver(observer func(string)) { r.onDrop = observer }
 
 type linuxRingReader interface {
-	Read() (ringbuf.Record, error)
+	ReadInto(*ringbuf.Record) error
 	Close() error
 }
 
@@ -126,7 +126,8 @@ func (r *LinuxReader) Start(ctx context.Context, eventCh chan<- RawFlowEvent) er
 
 	slog.Default().Info("linux flow reader started")
 
-	// Read events in a loop
+	// parseRawEvent copies the sample into a value before the next read.
+	var record ringbuf.Record
 	for {
 		select {
 		case <-ctx.Done():
@@ -134,8 +135,7 @@ func (r *LinuxReader) Start(ctx context.Context, eventCh chan<- RawFlowEvent) er
 		case <-stopCh:
 			return nil
 		default:
-			record, err := reader.Read()
-			if err != nil {
+			if err := reader.ReadInto(&record); err != nil {
 				if errors.Is(err, ringbuf.ErrClosed) {
 					if ctx.Err() != nil {
 						return ctx.Err()

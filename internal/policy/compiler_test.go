@@ -441,6 +441,44 @@ func TestCompileNativePoliciesUsesNodeAndSelfFactsWithoutServiceSynthesis(t *tes
 	assertRulePresent(t, result.PolicySet, Rule{CgroupID: 1, Direction: DirectionEgress, Peer: mustPrefix("10.96.0.10/32"), Protocol: ProtocolTCP, Port: 443})
 }
 
+func TestCompileNativePoliciesScopesRepeatedEmptyLabelMatches(t *testing.T) {
+	marked := map[string]string{"enabled": ""}
+	peer := NativePeer{PodSelector: &NativeLabelSelector{MatchLabels: marked}}
+	acrossNamespaces := peer
+	acrossNamespaces.NamespaceSelector = &NativeLabelSelector{}
+	p := nativePolicy("app", "marked", marked, []string{"Egress"}, nil, []NativeEgressRule{
+		{To: []NativePeer{peer}, Ports: []NativePort{{Protocol: "TCP", Port: 80}}},
+		{To: []NativePeer{acrossNamespaces}, Ports: []NativePort{{Protocol: "TCP", Port: 81}}},
+		{To: []NativePeer{acrossNamespaces}, Ports: []NativePort{{Protocol: "TCP", Port: 82}}},
+	})
+	input := ResolutionInput{
+		NodeIPs:    []netip.Addr{mustAddr("192.0.2.1")},
+		Namespaces: []ResolvedNamespace{{Name: "app"}, {Name: "app-v2"}},
+		Pods: []ResolvedPod{
+			{Namespace: "app-v2", Name: "other", Labels: marked, Local: true, CgroupIDs: []uint64{3}, PodIPs: []netip.Addr{mustAddr("10.0.0.3")}},
+			{Namespace: "app", Name: "missing", Local: true, CgroupIDs: []uint64{2}, PodIPs: []netip.Addr{mustAddr("10.0.0.2")}},
+			{Namespace: "app", Name: "selected", Labels: marked, Local: true, CgroupIDs: []uint64{1}, PodIPs: []netip.Addr{mustAddr("10.0.0.1")}},
+			{Namespace: "app", Name: "host", Labels: marked, Local: true, HostNetwork: true, PodIPs: []netip.Addr{mustAddr("192.0.2.1")}},
+		},
+	}
+	result, err := CompileNativePolicies([]NativeNetworkPolicy{p}, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := result.PolicySet
+	if len(result.Rejected) != 0 || len(set.Subjects) != 1 || set.Subjects[0].CgroupID != 1 || len(set.Rules) != 5 {
+		t.Fatalf("unexpected compilation result: %+v", result)
+	}
+	for _, port := range []uint16{80, 81, 82} {
+		rule := Rule{CgroupID: 1, Direction: DirectionEgress, Protocol: ProtocolTCP, Port: port, Peer: mustPrefix("10.0.0.1/32")}
+		assertRulePresent(t, set, rule)
+		if port != 80 {
+			rule.Peer = mustPrefix("10.0.0.3/32")
+			assertRulePresent(t, set, rule)
+		}
+	}
+}
+
 func TestCompileNativePoliciesIsDeterministicUnderObjectOrdering(t *testing.T) {
 	policies := []NativeNetworkPolicy{
 		nativePolicy("a", "one", map[string]string{"app": "web"}, []string{"Egress"}, nil, []NativeEgressRule{{

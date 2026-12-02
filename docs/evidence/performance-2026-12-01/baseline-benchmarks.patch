@@ -1,0 +1,132 @@
+diff --git a/internal/policy/native_test.go b/internal/policy/native_test.go
+--- a/internal/policy/native_test.go
++++ b/internal/policy/native_test.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"errors"
++	"os"
+ 	"reflect"
+ 	"strings"
+ 	"testing"
+@@ -675,3 +676,20 @@
+ 		t.Fatalf("error = %v, want expansion-cap error", err)
+ 	}
+ }
++
++func BenchmarkLoadExample(b *testing.B) {
++	data, err := os.ReadFile("../../examples/native/default-deny.yaml")
++	if err != nil {
++		b.Fatal(err)
++	}
++	b.ReportAllocs()
++	for b.Loop() {
++		policies, err := LoadNativePoliciesFromBytes(data)
++		if err != nil {
++			b.Fatal(err)
++		}
++		if len(policies) != 1 {
++			b.Fatalf("loaded %d policies, want 1", len(policies))
++		}
++	}
++}
+diff --git a/internal/enforcer/engine_keys_test.go b/internal/enforcer/engine_keys_test.go
+--- a/internal/enforcer/engine_keys_test.go
++++ b/internal/enforcer/engine_keys_test.go
+@@ -144,3 +144,34 @@
+ 		t.Fatalf("active_config inner map = type %s, flags %#x, key %d, value %d, entries %d", inner.Type, inner.Flags, inner.KeySize, inner.ValueSize, inner.MaxEntries)
+ 	}
+ }
++
++// The normal compiler output is ordered by cgroup. Each group of ten
++// subjects shares ten peers and one destination port in the reference fixture.
++func BenchmarkEncodeReference(b *testing.B) {
++	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}
++	for i := range 250 {
++		id := uint64(1000 + i)
++		set.Subjects = append(set.Subjects, policy.Subject{
++			CgroupID: id, Isolated: policy.DirectionEgress,
++			PodIPs: []netip.Addr{netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)})},
++		})
++		set.ClassifiedCgroups = append(set.ClassifiedCgroups, id)
++		for j := range 10 {
++			addr := netip.AddrFrom4([4]byte{198, 51, 100, byte((i/10)*10 + j + 1)})
++			set.Rules = append(set.Rules, policy.Rule{
++				CgroupID: id, Direction: policy.DirectionEgress, Protocol: policy.ProtocolTCP,
++				Port: uint16(10000 + i/10), Peer: netip.PrefixFrom(addr, 32),
++			})
++		}
++	}
++	b.ReportAllocs()
++	for b.Loop() {
++		encoded, err := encodePolicySet(0, set)
++		if err != nil {
++			b.Fatal(err)
++		}
++		if len(encoded.Rules) != 2500 {
++			b.Fatalf("encoded %d rules, want 2500", len(encoded.Rules))
++		}
++	}
++}
+diff --git a/internal/cli/native_snapshot_benchmark_linux_test.go b/internal/cli/native_snapshot_benchmark_linux_test.go
+--- a/internal/cli/native_snapshot_benchmark_linux_test.go
++++ b/internal/cli/native_snapshot_benchmark_linux_test.go
+@@ -9,12 +9,14 @@
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+ 	networkingv1 "k8s.io/api/networking/v1"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/types"
+ 	"k8s.io/apimachinery/pkg/util/intstr"
++	"k8s.io/client-go/kubernetes/fake"
+ 	corelisters "k8s.io/client-go/listers/core/v1"
+ 	networkinglisters "k8s.io/client-go/listers/networking/v1"
+ 	"k8s.io/client-go/tools/cache"
+@@ -142,3 +144,43 @@
+ 	deny := false
+ 	return &corev1.SecurityContext{AllowPrivilegeEscalation: &deny, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}}}
+ }
++
++// Measure the four production informers from startup through the first
++// synchronized cache view, independently of engine creation and packet I/O.
++func BenchmarkNativeInformerStartup(b *testing.B) {
++	b.ReportAllocs()
++	for i := 0; i < b.N; i++ {
++		b.StopTimer()
++		client := fake.NewSimpleClientset(
++			&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
++			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
++		)
++		informers := newNativeAgentInformers(client, "node-a")
++		dirty := make(chan struct{}, 1)
++		checkers := make([]cache.InformerSynced, 0, len(informers))
++		for _, informer := range informers {
++			if err := replaceNativeAgentHandler(informer, dirty); err != nil {
++				b.Fatal(err)
++			}
++			checkers = append(checkers, informer.HasSynced)
++		}
++		ctx, cancel := context.WithTimeout(b.Context(), 5*time.Second)
++		done := make(chan struct{}, len(informers))
++		b.StartTimer()
++		for _, informer := range informers {
++			go func() {
++				informer.Run(ctx.Done())
++				done <- struct{}{}
++			}()
++		}
++		err := waitForNativeAgentCacheSync(ctx, time.Second, checkers...)
++		b.StopTimer()
++		cancel()
++		for range informers {
++			<-done
++		}
++		if err != nil {
++			b.Fatal(err)
++		}
++	}
++}

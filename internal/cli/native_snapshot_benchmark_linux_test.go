@@ -9,12 +9,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	networkinglisters "k8s.io/client-go/listers/networking/v1"
 	"k8s.io/client-go/tools/cache"
@@ -141,4 +143,45 @@ func BenchmarkNativeSnapshotReconciliation(b *testing.B) {
 func benchmarkSecurityContext() *corev1.SecurityContext {
 	deny := false
 	return &corev1.SecurityContext{AllowPrivilegeEscalation: &deny, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}}}
+}
+
+// Measure the four production informers from startup through the first
+// synchronized cache view, independently of engine creation and packet I/O.
+func BenchmarkNativeInformerStartup(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		client := fake.NewSimpleClientset(
+			&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
+		)
+		informers := newNativeAgentInformers(client, "node-a")
+		dirty := make(chan struct{}, 1)
+		checkers := make([]cache.DoneChecker, 0, len(informers))
+		for _, informer := range informers {
+			registration, err := replaceNativeAgentHandler(informer, dirty)
+			if err != nil {
+				b.Fatal(err)
+			}
+			checkers = append(checkers, registration.HasSyncedChecker())
+		}
+		ctx, cancel := context.WithTimeout(b.Context(), 5*time.Second)
+		done := make(chan struct{}, len(informers))
+		b.StartTimer()
+		for _, informer := range informers {
+			go func() {
+				informer.Run(ctx.Done())
+				done <- struct{}{}
+			}()
+		}
+		err := waitForNativeAgentCacheSync(ctx, time.Second, checkers...)
+		b.StopTimer()
+		cancel()
+		for range informers {
+			<-done
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }

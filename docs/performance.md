@@ -7,6 +7,7 @@ kernel-path performance or Kubernetes availability.
 - [Historical reference results](#historical-reference-results)
 - [Restart continuity results](#restart-continuity-results)
 - [OpenTelemetry decision logs](#opentelemetry-decision-logs)
+- [Local startup and reconciliation comparison](#local-startup-and-reconciliation-comparison)
 - [Run measurements](#run-measurements)
 - [Evidence contract](#evidence-contract)
 - [CI acceptance](#ci-acceptance)
@@ -131,6 +132,59 @@ accounted for. `make verify-performance` validated the repeat bundle.
 [First packet run](evidence/otel-flow-logs-2026-11-26/phase5-packet-first.json) ·
 [Base revision](evidence/otel-flow-logs-2026-11-26/phase5-packet-base.json) ·
 [Repeat packet run](evidence/otel-flow-logs-2026-11-26/phase5-packet-repeat.json)
+
+## Local startup and reconciliation comparison
+
+The December 1, 2026 samples compare `949f325` with the working tree before
+the namespace-scoped Pod label index. Both versions ran the same workloads on
+arm64 Linux with Go 1.27.4, CPUs 0 and 1, and `GOMAXPROCS=2`. The Go
+benchmark rows show the median of five runs. The full-agent rows show the
+median of six samples across two runs per revision.
+[Samples and environment](evidence/performance-2026-12-01/measurements.txt)
+
+| Workload | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| Four informers from start to synchronization, fake API with one Node and one Namespace | 101.84 ms | 0.423 ms | 241× |
+| Load and validate the default-deny example in memory | 12.39 µs | 10.69 µs | 1.16× |
+| Compile 250 Pods, 25 policies, 2,500 rules | 717 µs | 341 µs | 2.10× |
+| Encode 2,500 compiled rules for the engine | 415 µs | 50.5 µs | 8.21× |
+| Reconcile snapshot with a no-op engine, policy change | 1.377 ms | 1.086 ms | 1.27× |
+| Reconcile snapshot with a no-op engine, Pod IP change | 1.307 ms | 1.027 ms | 1.27× |
+| Reconcile snapshot with a no-op engine, label selectors | 2.702 ms | 1.703 ms | 1.59× |
+| Full agent activation, fake Kubernetes API and real kernel enforcement | 212.27 ms | 109.39 ms | 1.94× |
+| Informer update to observed active epoch, same agent fixture | 104.06 ms | 103.65 ms | 1.00× |
+
+The agent now waits for each informer's store and initial event handlers to
+signal readiness. The full-agent fixture also resolves container cgroups,
+compiles policy and applies it to the kernel. Its event probe includes the
+50 ms debounce and polls metrics every 100 ms. The compiler used 470,597
+bytes per operation, down from 735,545, while allocations increased from
+3,826 to 3,892. The engine encoder went from 62 allocations to 11.
+
+In the separate three-sample real-kernel gate, changed-policy apply p95 fell
+from 6.26 ms to 4.87 ms. Both revisions passed the UDP, TCP and flow-accounting
+gates. The CI compatibility-image step took 2.46 s with the source build and
+0.39 s when derived from the existing local agent image. That comparison
+covers the second image in the rollout test with a warm builder.
+
+To compare the current tree with `949f325` on Linux, start in the current
+repository root. The baseline patch adds the three missing benchmarks and
+calls the original informer registration and cache-sync functions. Both
+informer runs use the same fake objects and timer boundaries.
+[Baseline benchmark patch](evidence/performance-2026-12-01/baseline-benchmarks.patch)
+
+```sh
+set -eu
+candidate=$(pwd)
+baseline=$(mktemp -d)
+git archive 949f325f891051bf1f2a2c0b382cdf697d27012a | tar -x -C "$baseline"
+(cd "$baseline" && git apply "$candidate/docs/evidence/performance-2026-12-01/baseline-benchmarks.patch")
+for tree in "$baseline" "$candidate"; do
+  (cd "$tree" && GOMAXPROCS=2 taskset -c 0,1 go test -p=1 -run '^$' -benchmem -benchtime=350ms -count=5 \
+    -bench '^Benchmark(NativeInformerStartup|LoadExample|CompileReferenceFixture|EncodeReference|NativeSnapshotReconciliation)$' \
+    ./internal/policy ./internal/enforcer ./internal/cli)
+done
+```
 
 ## Run measurements
 

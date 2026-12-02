@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 
 	yaml "gopkg.in/yaml.v3"
@@ -391,132 +390,110 @@ func classifyNativeDecodeError(document int, err error) error {
 type nativeFieldCheck func(node *yaml.Node, field string, document int) error
 
 func validateNativeFieldNames(node *yaml.Node, field string, document int, list bool) error {
-	policyFields := nativePolicyFieldChecks()
 	if list {
-		return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-			"apiVersion": stringNativeField,
-			"kind":       stringNativeField,
-			"metadata":   mappingNativeField(nativeListMetadataFieldChecks()),
-			"items": sequenceNativeField(func(item *yaml.Node, itemField string, itemDocument int) error {
-				return validateNativeMapping(item, itemField, itemDocument, policyFields)
-			}),
-		})
+		return validateNativeMapping(node, field, document, nativeListFields)
 	}
-	return validateNativeMapping(node, field, document, policyFields)
+	return validateNativeMapping(node, field, document, nativePolicyFields)
 }
 
-func nativePolicyFieldChecks() map[string]nativeFieldCheck {
-	return map[string]nativeFieldCheck{
-		"apiVersion": stringNativeField,
-		"kind":       stringNativeField,
-		"metadata":   mappingNativeField(nativeMetadataFieldChecks()),
-		"spec": mappingNativeField(map[string]nativeFieldCheck{
-			"podSelector": mappingNativeField(nativeSelectorFieldChecks()),
-			"policyTypes": sequenceNativeField(stringNativeField),
-			"ingress": sequenceNativeField(func(node *yaml.Node, field string, document int) error {
-				return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-					"from":  sequenceNativeField(nativePeerFieldCheck),
-					"ports": sequenceNativeField(nativePortFieldCheck),
-				})
-			}),
-			"egress": sequenceNativeField(func(node *yaml.Node, field string, document int) error {
-				return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-					"to":    sequenceNativeField(nativePeerFieldCheck),
-					"ports": sequenceNativeField(nativePortFieldCheck),
-				})
-			}),
-		}),
-	}
+// Both schemas are read-only and shared across documents and list items.
+var nativeListFields = map[string]nativeFieldCheck{
+	"apiVersion": stringNativeField,
+	"kind":       stringNativeField,
+	"metadata":   mappingNativeField(nativeListMetadataFields),
+	"items":      sequenceNativeField(requiredMappingNativeField(nativePolicyFields)),
 }
 
-func nativeMetadataFieldChecks() map[string]nativeFieldCheck {
-	return map[string]nativeFieldCheck{
-		"name":                       optionalStringNativeField,
-		"generateName":               optionalStringNativeField,
-		"namespace":                  optionalStringNativeField,
-		"selfLink":                   optionalStringNativeField,
-		"uid":                        optionalStringNativeField,
-		"resourceVersion":            optionalStringNativeField,
-		"generation":                 optionalIntegerNativeField,
-		"creationTimestamp":          timestampNativeField,
-		"deletionTimestamp":          timestampNativeField,
-		"deletionGracePeriodSeconds": optionalIntegerNativeField,
-		"labels":                     stringMapNativeField,
-		"annotations":                stringMapNativeField,
-		"ownerReferences": sequenceNativeField(func(node *yaml.Node, field string, document int) error {
-			return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-				"apiVersion":         stringNativeField,
-				"kind":               stringNativeField,
-				"name":               stringNativeField,
-				"uid":                stringNativeField,
-				"controller":         optionalBooleanNativeField,
-				"blockOwnerDeletion": optionalBooleanNativeField,
-			})
-		}),
-		"finalizers": sequenceNativeField(stringNativeField),
-		"managedFields": sequenceNativeField(func(node *yaml.Node, field string, document int) error {
-			return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-				"manager":     optionalStringNativeField,
-				"operation":   optionalStringNativeField,
-				"apiVersion":  optionalStringNativeField,
-				"time":        timestampNativeField,
-				"fieldsType":  optionalStringNativeField,
-				"fieldsV1":    mapNativeField,
-				"subresource": optionalStringNativeField,
-			})
-		}),
-	}
+var nativePolicyFields = map[string]nativeFieldCheck{
+	"apiVersion": stringNativeField,
+	"kind":       stringNativeField,
+	"metadata":   mappingNativeField(nativeMetadataFields),
+	"spec": mappingNativeField(map[string]nativeFieldCheck{
+		"podSelector": mappingNativeField(nativeSelectorFields),
+		"policyTypes": sequenceNativeField(stringNativeField),
+		"ingress": sequenceNativeField(requiredMappingNativeField(map[string]nativeFieldCheck{
+			"from":  sequenceNativeField(nativePeerFieldCheck),
+			"ports": sequenceNativeField(nativePortFieldCheck),
+		})),
+		"egress": sequenceNativeField(requiredMappingNativeField(map[string]nativeFieldCheck{
+			"to":    sequenceNativeField(nativePeerFieldCheck),
+			"ports": sequenceNativeField(nativePortFieldCheck),
+		})),
+	}),
 }
 
-func nativeListMetadataFieldChecks() map[string]nativeFieldCheck {
-	return map[string]nativeFieldCheck{
-		"selfLink":           optionalStringNativeField,
-		"resourceVersion":    optionalStringNativeField,
-		"continue":           optionalStringNativeField,
-		"remainingItemCount": optionalIntegerNativeField,
-		"shardInfo": mappingNativeField(map[string]nativeFieldCheck{
-			"selector": stringNativeField,
-		}),
-	}
+var nativeMetadataFields = map[string]nativeFieldCheck{
+	"name":                       optionalStringNativeField,
+	"generateName":               optionalStringNativeField,
+	"namespace":                  optionalStringNativeField,
+	"selfLink":                   optionalStringNativeField,
+	"uid":                        optionalStringNativeField,
+	"resourceVersion":            optionalStringNativeField,
+	"generation":                 optionalIntegerNativeField,
+	"creationTimestamp":          timestampNativeField,
+	"deletionTimestamp":          timestampNativeField,
+	"deletionGracePeriodSeconds": optionalIntegerNativeField,
+	"labels":                     stringMapNativeField,
+	"annotations":                stringMapNativeField,
+	"ownerReferences": sequenceNativeField(requiredMappingNativeField(map[string]nativeFieldCheck{
+		"apiVersion":         stringNativeField,
+		"kind":               stringNativeField,
+		"name":               stringNativeField,
+		"uid":                stringNativeField,
+		"controller":         optionalBooleanNativeField,
+		"blockOwnerDeletion": optionalBooleanNativeField,
+	})),
+	"finalizers": sequenceNativeField(stringNativeField),
+	"managedFields": sequenceNativeField(requiredMappingNativeField(map[string]nativeFieldCheck{
+		"manager":     optionalStringNativeField,
+		"operation":   optionalStringNativeField,
+		"apiVersion":  optionalStringNativeField,
+		"time":        timestampNativeField,
+		"fieldsType":  optionalStringNativeField,
+		"fieldsV1":    mapNativeField,
+		"subresource": optionalStringNativeField,
+	})),
 }
 
-func nativeSelectorFieldChecks() map[string]nativeFieldCheck {
-	return map[string]nativeFieldCheck{
-		"matchLabels": stringMapNativeField,
-		"matchExpressions": sequenceNativeField(func(node *yaml.Node, field string, document int) error {
-			return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-				"key":      stringNativeField,
-				"operator": stringNativeField,
-				"values":   sequenceNativeField(stringNativeField),
-			})
-		}),
-	}
+var nativeListMetadataFields = map[string]nativeFieldCheck{
+	"selfLink":           optionalStringNativeField,
+	"resourceVersion":    optionalStringNativeField,
+	"continue":           optionalStringNativeField,
+	"remainingItemCount": optionalIntegerNativeField,
+	"shardInfo": mappingNativeField(map[string]nativeFieldCheck{
+		"selector": stringNativeField,
+	}),
 }
 
-func nativePeerFieldCheck(node *yaml.Node, field string, document int) error {
-	return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-		"podSelector":       mappingNativeField(nativeSelectorFieldChecks()),
-		"namespaceSelector": mappingNativeField(nativeSelectorFieldChecks()),
-		"ipBlock": mappingNativeField(map[string]nativeFieldCheck{
-			"cidr":   stringNativeField,
-			"except": sequenceNativeField(stringNativeField),
-		}),
-	})
+var nativeSelectorFields = map[string]nativeFieldCheck{
+	"matchLabels": stringMapNativeField,
+	"matchExpressions": sequenceNativeField(requiredMappingNativeField(map[string]nativeFieldCheck{
+		"key":      stringNativeField,
+		"operator": stringNativeField,
+		"values":   sequenceNativeField(stringNativeField),
+	})),
 }
 
-func nativePortFieldCheck(node *yaml.Node, field string, document int) error {
-	return validateNativeMapping(node, field, document, map[string]nativeFieldCheck{
-		"protocol": optionalStringNativeField,
-		"port":     portValueNativeField,
-		"endPort":  optionalIntegerNativeField,
-	})
-}
+var nativePeerFieldCheck = requiredMappingNativeField(map[string]nativeFieldCheck{
+	"podSelector":       mappingNativeField(nativeSelectorFields),
+	"namespaceSelector": mappingNativeField(nativeSelectorFields),
+	"ipBlock": mappingNativeField(map[string]nativeFieldCheck{
+		"cidr":   stringNativeField,
+		"except": sequenceNativeField(stringNativeField),
+	}),
+})
+
+var nativePortFieldCheck = requiredMappingNativeField(map[string]nativeFieldCheck{
+	"protocol": optionalStringNativeField,
+	"port":     portValueNativeField,
+	"endPort":  optionalIntegerNativeField,
+})
 
 func validateNativeMapping(node *yaml.Node, field string, document int, checks map[string]nativeFieldCheck) error {
 	if node.Kind != yaml.MappingNode {
 		return nativeShapeError(document, field, "must be an object")
 	}
-	seen := make(map[string]struct{}, len(checks))
+	seen := make(map[string]struct{}, min(len(checks), len(node.Content)/2))
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode := node.Content[i]
 		valueNode := node.Content[i+1]
@@ -627,6 +604,12 @@ func stringMapNativeField(node *yaml.Node, field string, document int) error {
 		}
 	}
 	return nil
+}
+
+func requiredMappingNativeField(checks map[string]nativeFieldCheck) nativeFieldCheck {
+	return func(node *yaml.Node, field string, document int) error {
+		return validateNativeMapping(node, field, document, checks)
+	}
 }
 
 func mappingNativeField(checks map[string]nativeFieldCheck) nativeFieldCheck {
@@ -862,11 +845,8 @@ func validateNativePolicy(policy *NativeNetworkPolicy) error {
 			namespace = meta.Namespace
 		}
 	}
-	field := func(path string) string {
-		return policy.FieldPrefix + path
-	}
 	invalid := func(path, message string) error {
-		return NativeValidationError{Document: document, Namespace: namespace, Name: name, Field: field(path), Message: message}
+		return NativeValidationError{Document: document, Namespace: namespace, Name: name, Field: policy.FieldPrefix + path, Message: message}
 	}
 
 	if policy.APIVersion != NativeNetworkPolicyAPIVersion {
@@ -890,19 +870,17 @@ func validateNativePolicy(policy *NativeNetworkPolicy) error {
 		}
 	}
 	for _, key := range sortedNativeMapKeys(meta.Labels) {
-		path := fmt.Sprintf("metadata.labels[%q]", key)
 		if errs := utilvalidation.IsQualifiedName(key); len(errs) > 0 {
-			return invalid(path, "key must be a valid Kubernetes qualified name")
+			return invalid(fmt.Sprintf("metadata.labels[%q]", key), "key must be a valid Kubernetes qualified name")
 		}
 		if errs := utilvalidation.IsValidLabelValue(meta.Labels[key]); len(errs) > 0 {
-			return invalid(path, "value must be a valid Kubernetes label value")
+			return invalid(fmt.Sprintf("metadata.labels[%q]", key), "value must be a valid Kubernetes label value")
 		}
 	}
 	annotationSize := 0
 	for _, key := range sortedNativeMapKeys(meta.Annotations) {
-		path := fmt.Sprintf("metadata.annotations[%q]", key)
 		if errs := utilvalidation.IsQualifiedName(strings.ToLower(key)); len(errs) > 0 {
-			return invalid(path, "key must be a valid Kubernetes qualified name")
+			return invalid(fmt.Sprintf("metadata.annotations[%q]", key), "key must be a valid Kubernetes qualified name")
 		}
 		annotationSize += len(key) + len(meta.Annotations[key])
 	}
@@ -915,8 +893,8 @@ func validateNativePolicy(policy *NativeNetworkPolicy) error {
 	if policy.Spec.PodSelector == nil {
 		return invalid("spec.podSelector", "must be provided")
 	}
-	if err := validateNativeSelector(policy.Spec.PodSelector, field("spec.podSelector")); err != nil {
-		return withNativeContext(err, document, namespace, name)
+	if err := validateNativeSelector(policy.Spec.PodSelector, "spec.podSelector"); err != nil {
+		return invalid(err.Field, err.Message)
 	}
 
 	if policy.Spec.PolicyTypes != nil {
@@ -925,12 +903,11 @@ func validateNativePolicy(policy *NativeNetworkPolicy) error {
 		}
 		seen := make(map[string]struct{}, len(*policy.Spec.PolicyTypes))
 		for i, policyType := range *policy.Spec.PolicyTypes {
-			path := field(fmt.Sprintf("spec.policyTypes[%d]", i))
 			if policyType != "Ingress" && policyType != "Egress" {
-				return NativeValidationError{Document: document, Namespace: namespace, Name: name, Field: path, Message: "must be Ingress or Egress"}
+				return invalid(fmt.Sprintf("spec.policyTypes[%d]", i), "must be Ingress or Egress")
 			}
 			if _, ok := seen[policyType]; ok {
-				return NativeValidationError{Document: document, Namespace: namespace, Name: name, Field: path, Message: "must not contain duplicates"}
+				return invalid(fmt.Sprintf("spec.policyTypes[%d]", i), "must not contain duplicates")
 			}
 			seen[policyType] = struct{}{}
 		}
@@ -954,13 +931,13 @@ func validateNativePolicy(policy *NativeNetworkPolicy) error {
 			return invalid(fmt.Sprintf("spec.ingress[%d].ports", i), "must include at least one explicit numeric port")
 		}
 		for j, peer := range rule.From {
-			if err := validateNativePeer(peer, field(fmt.Sprintf("spec.ingress[%d].from[%d]", i, j))); err != nil {
-				return withNativeContext(err, document, namespace, name)
+			if err := validateNativePeer(peer); err != nil {
+				return invalid(fmt.Sprintf("spec.ingress[%d].from[%d]%s", i, j, err.Field), err.Message)
 			}
 		}
 		for j, port := range rule.Ports {
-			if err := validateNativePort(port, field(fmt.Sprintf("spec.ingress[%d].ports[%d]", i, j))); err != nil {
-				return withNativeContext(err, document, namespace, name)
+			if err := validateNativePort(port); err != nil {
+				return invalid(fmt.Sprintf("spec.ingress[%d].ports[%d]%s", i, j, err.Field), err.Message)
 			}
 		}
 	}
@@ -972,13 +949,13 @@ func validateNativePolicy(policy *NativeNetworkPolicy) error {
 			return invalid(fmt.Sprintf("spec.egress[%d].ports", i), "must include at least one explicit numeric port")
 		}
 		for j, peer := range rule.To {
-			if err := validateNativePeer(peer, field(fmt.Sprintf("spec.egress[%d].to[%d]", i, j))); err != nil {
-				return withNativeContext(err, document, namespace, name)
+			if err := validateNativePeer(peer); err != nil {
+				return invalid(fmt.Sprintf("spec.egress[%d].to[%d]%s", i, j, err.Field), err.Message)
 			}
 		}
 		for j, port := range rule.Ports {
-			if err := validateNativePort(port, field(fmt.Sprintf("spec.egress[%d].ports[%d]", i, j))); err != nil {
-				return withNativeContext(err, document, namespace, name)
+			if err := validateNativePort(port); err != nil {
+				return invalid(fmt.Sprintf("spec.egress[%d].ports[%d]%s", i, j, err.Field), err.Message)
 			}
 		}
 	}
@@ -995,95 +972,66 @@ func sortedNativeMapKeys(values map[string]string) []string {
 	return keys
 }
 
-func withNativeContext(err error, document int, namespace, name string) error {
-	var validationErr NativeValidationError
-	if errors.As(err, &validationErr) {
-		if validationErr.Document <= 0 {
-			validationErr.Document = document
-		}
-		if validationErr.Namespace == "" {
-			validationErr.Namespace = namespace
-		}
-		if validationErr.Name == "" {
-			validationErr.Name = name
-		}
-		return validationErr
-	}
-	return err
-}
-
-func validateNativeSelector(selector *NativeLabelSelector, field string) error {
+func validateNativeSelector(selector *NativeLabelSelector, field string) *NativeValidationError {
 	if selector == nil {
-		return NativeValidationError{Field: field, Message: "must be provided"}
+		return &NativeValidationError{Field: field, Message: "must be provided"}
 	}
-	metav1Selector := &metav1.LabelSelector{
-		MatchLabels: selector.MatchLabels,
-		MatchExpressions: func() []metav1.LabelSelectorRequirement {
-			requirements := make([]metav1.LabelSelectorRequirement, 0, len(selector.MatchExpressions))
-			for _, expression := range selector.MatchExpressions {
-				requirements = append(requirements, metav1.LabelSelectorRequirement{
-					Key: expression.Key, Operator: metav1.LabelSelectorOperator(expression.Operator), Values: expression.Values,
-				})
-			}
-			return requirements
-		}(),
-	}
-	if _, err := metav1.LabelSelectorAsSelector(metav1Selector); err != nil {
-		return NativeValidationError{Field: field, Message: fmt.Sprintf("invalid selector: %v", err)}
+	if _, err := selectorForNative(selector); err != nil {
+		return &NativeValidationError{Field: field, Message: fmt.Sprintf("invalid selector: %v", err)}
 	}
 	return nil
 }
 
-func validateNativePeer(peer NativePeer, field string) error {
+func validateNativePeer(peer NativePeer) *NativeValidationError {
 	hasPod := peer.PodSelector != nil
 	hasNamespace := peer.NamespaceSelector != nil
 	hasIPBlock := peer.IPBlock != nil
 	if !hasPod && !hasNamespace && !hasIPBlock {
-		return NativeValidationError{Field: field, Message: "must specify podSelector, namespaceSelector, or ipBlock"}
+		return &NativeValidationError{Message: "must specify podSelector, namespaceSelector, or ipBlock"}
 	}
 	if hasIPBlock && (hasPod || hasNamespace) {
-		return NativeValidationError{Field: field, Message: "ipBlock cannot be combined with selectors"}
+		return &NativeValidationError{Message: "ipBlock cannot be combined with selectors"}
 	}
 	if hasPod {
-		if err := validateNativeSelector(peer.PodSelector, field+".podSelector"); err != nil {
+		if err := validateNativeSelector(peer.PodSelector, ".podSelector"); err != nil {
 			return err
 		}
 	}
 	if hasNamespace {
-		if err := validateNativeSelector(peer.NamespaceSelector, field+".namespaceSelector"); err != nil {
+		if err := validateNativeSelector(peer.NamespaceSelector, ".namespaceSelector"); err != nil {
 			return err
 		}
 	}
 	if hasIPBlock {
 		if _, err := ExpandNativeIPBlock(*peer.IPBlock); err != nil {
-			return NativeValidationError{Field: field + ".ipBlock", Message: err.Error()}
+			return &NativeValidationError{Field: ".ipBlock", Message: err.Error()}
 		}
 	}
 	return nil
 }
 
-func validateNativePort(port NativePort, field string) error {
+func validateNativePort(port NativePort) *NativeValidationError {
 	if port.Protocol != "TCP" && port.Protocol != "UDP" {
-		return NativeValidationError{Field: field + ".protocol", Message: "must be TCP or UDP"}
+		return &NativeValidationError{Field: ".protocol", Message: "must be TCP or UDP"}
 	}
 	if port.PortName != "" {
 		if port.EndPort != nil {
-			return NativeValidationError{Field: field + ".endPort", Message: "requires a numeric port"}
+			return &NativeValidationError{Field: ".endPort", Message: "requires a numeric port"}
 		}
 		if problems := utilvalidation.IsValidPortName(port.PortName); len(problems) != 0 {
-			return NativeValidationError{Field: field + ".port", Message: strings.Join(problems, ", ")}
+			return &NativeValidationError{Field: ".port", Message: strings.Join(problems, ", ")}
 		}
 		return nil
 	}
 	if port.Port < 1 || port.Port > 65535 {
-		return NativeValidationError{Field: field + ".port", Message: "must be between 1 and 65535"}
+		return &NativeValidationError{Field: ".port", Message: "must be between 1 and 65535"}
 	}
 	if port.EndPort != nil {
 		if *port.EndPort < 1 || *port.EndPort > 65535 {
-			return NativeValidationError{Field: field + ".endPort", Message: "must be between 1 and 65535"}
+			return &NativeValidationError{Field: ".endPort", Message: "must be between 1 and 65535"}
 		}
 		if *port.EndPort < port.Port {
-			return NativeValidationError{Field: field + ".endPort", Message: "must be greater than or equal to port"}
+			return &NativeValidationError{Field: ".endPort", Message: "must be greater than or equal to port"}
 		}
 	}
 	return nil
