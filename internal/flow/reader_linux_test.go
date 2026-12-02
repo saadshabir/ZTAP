@@ -71,14 +71,14 @@ type blockingLinuxRingReader struct {
 	once    sync.Once
 }
 
-func (r *blockingLinuxRingReader) Read() (ringbuf.Record, error) {
+func (r *blockingLinuxRingReader) ReadInto(record *ringbuf.Record) error {
 	select {
 	case <-r.started:
 	default:
 		close(r.started)
 	}
 	<-r.closed
-	return ringbuf.Record{}, ringbuf.ErrClosed
+	return ringbuf.ErrClosed
 }
 
 func (r *blockingLinuxRingReader) Close() error {
@@ -127,13 +127,14 @@ func TestLinuxReaderContextCancellationClosesBlockedRingReader(t *testing.T) {
 
 type sampleRingReader struct{ records [][]byte }
 
-func (r *sampleRingReader) Read() (ringbuf.Record, error) {
+func (r *sampleRingReader) ReadInto(record *ringbuf.Record) error {
 	if len(r.records) == 0 {
-		return ringbuf.Record{}, ringbuf.ErrClosed
+		return ringbuf.ErrClosed
 	}
 	sample := r.records[0]
 	r.records = r.records[1:]
-	return ringbuf.Record{RawSample: sample}, nil
+	record.RawSample = append(record.RawSample[:0], sample...)
+	return nil
 }
 
 func (*sampleRingReader) Close() error { return nil }

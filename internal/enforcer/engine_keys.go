@@ -1,11 +1,12 @@
 package enforcer
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math/bits"
 	"net/netip"
-	"sort"
+	"slices"
 
 	"github.com/saadshabir/ZTAP/internal/policy"
 )
@@ -134,12 +135,9 @@ func encodePolicySet(slot uint32, set policy.PolicySet) (encodedPolicySet, error
 	encoded := encodedPolicySet{
 		Subjects: make([]encodedSubjectState, 0, len(set.Subjects)),
 		Nodes:    make([]nodeBypassKey, 0, len(set.NodeIPs)),
-		Self:     make([]selfBypassKey, 0),
+		Self:     make([]selfBypassKey, 0, len(set.Subjects)),
 		Rules:    make([]policyRuleKey, 0, len(set.Rules)),
 	}
-	seenNodes := make(map[nodeBypassKey]struct{}, len(set.NodeIPs))
-	seenSelf := make(map[selfBypassKey]struct{})
-	seenRules := make(map[policyRuleKey]struct{}, len(set.Rules))
 	portRangeMasks := make(map[uint64][2]uint16)
 
 	for _, rule := range set.Rules {
@@ -147,15 +145,12 @@ func encodePolicySet(slot uint32, set policy.PolicySet) (encodedPolicySet, error
 		if err != nil {
 			return encodedPolicySet{}, err
 		}
-		seenRules[key] = struct{}{}
+		encoded.Rules = append(encoded.Rules, key)
 		if wildcardBits := key.portWildcardBits(); wildcardBits != 0 {
 			masks := portRangeMasks[key.CgroupID]
 			masks[key.directionIndex()] |= 1 << (wildcardBits - 1)
 			portRangeMasks[key.CgroupID] = masks
 		}
-	}
-	for key := range seenRules {
-		encoded.Rules = append(encoded.Rules, key)
 	}
 
 	for _, subject := range set.Subjects {
@@ -170,51 +165,44 @@ func encodePolicySet(slot uint32, set policy.PolicySet) (encodedPolicySet, error
 		for _, address := range subject.PodIPs {
 			key := selfBypassKey{CgroupID: subject.CgroupID, Slot: slot}
 			key.Address = address.As4()
-			seenSelf[key] = struct{}{}
+			encoded.Self = append(encoded.Self, key)
 		}
 	}
-	for _, id := range set.ClassifiedCgroups {
-		encoded.Classified = append(encoded.Classified, subjectStateKey{CgroupID: id, Slot: slot})
-	}
-	sort.Slice(encoded.Classified, func(i, j int) bool { return encoded.Classified[i].CgroupID < encoded.Classified[j].CgroupID })
-	for address := range seenSelf {
-		encoded.Self = append(encoded.Self, address)
+	if len(set.ClassifiedCgroups) > 0 {
+		encoded.Classified = make([]subjectStateKey, len(set.ClassifiedCgroups))
+		for i, id := range set.ClassifiedCgroups {
+			encoded.Classified[i] = subjectStateKey{CgroupID: id, Slot: slot}
+		}
 	}
 	for _, address := range set.NodeIPs {
-		key := nodeBypassKey{Slot: slot, Address: address.As4()}
-		seenNodes[key] = struct{}{}
+		encoded.Nodes = append(encoded.Nodes, nodeBypassKey{Slot: slot, Address: address.As4()})
 	}
-	for key := range seenNodes {
-		encoded.Nodes = append(encoded.Nodes, key)
-	}
-	sort.Slice(encoded.Subjects, func(i, j int) bool {
-		return encoded.Subjects[i].Key.CgroupID < encoded.Subjects[j].Key.CgroupID
+	// Canonical ordering is required for slot comparison and recovery. Sorting
+	// the incoming keys directly also keeps already-ordered runs intact.
+	slices.SortFunc(encoded.Classified, func(a, b subjectStateKey) int { return cmp.Compare(a.CgroupID, b.CgroupID) })
+	slices.SortFunc(encoded.Subjects, func(a, b encodedSubjectState) int { return cmp.Compare(a.Key.CgroupID, b.Key.CgroupID) })
+	slices.SortFunc(encoded.Nodes, func(a, b nodeBypassKey) int { return compareIPv4(a.Address, b.Address) })
+	slices.SortFunc(encoded.Self, func(a, b selfBypassKey) int {
+		if a.CgroupID != b.CgroupID {
+			return cmp.Compare(a.CgroupID, b.CgroupID)
+		}
+		return compareIPv4(a.Address, b.Address)
 	})
-	sort.Slice(encoded.Nodes, func(i, j int) bool {
-		if encoded.Nodes[i].Slot != encoded.Nodes[j].Slot {
-			return encoded.Nodes[i].Slot < encoded.Nodes[j].Slot
+	slices.SortFunc(encoded.Rules, func(a, b policyRuleKey) int {
+		if a.Meta != b.Meta {
+			return cmp.Compare(a.Meta, b.Meta)
 		}
-		return compareIPv4(encoded.Nodes[i].Address, encoded.Nodes[j].Address) < 0
+		if a.CgroupID != b.CgroupID {
+			return cmp.Compare(a.CgroupID, b.CgroupID)
+		}
+		if a.PrefixLength != b.PrefixLength {
+			return cmp.Compare(a.PrefixLength, b.PrefixLength)
+		}
+		return compareIPv4(a.Peer, b.Peer)
 	})
-	sort.Slice(encoded.Self, func(i, j int) bool {
-		if encoded.Self[i].CgroupID != encoded.Self[j].CgroupID {
-			return encoded.Self[i].CgroupID < encoded.Self[j].CgroupID
-		}
-		return compareIPv4(encoded.Self[i].Address, encoded.Self[j].Address) < 0
-	})
-	sort.Slice(encoded.Rules, func(i, j int) bool {
-		left, right := encoded.Rules[i], encoded.Rules[j]
-		if left.Meta != right.Meta {
-			return left.Meta < right.Meta
-		}
-		if left.CgroupID != right.CgroupID {
-			return left.CgroupID < right.CgroupID
-		}
-		if left.PrefixLength != right.PrefixLength {
-			return left.PrefixLength < right.PrefixLength
-		}
-		return compareIPv4(left.Peer, right.Peer) < 0
-	})
+	encoded.Nodes = slices.Compact(encoded.Nodes)
+	encoded.Self = slices.Compact(encoded.Self)
+	encoded.Rules = slices.Compact(encoded.Rules)
 	return encoded, nil
 }
 

@@ -1,0 +1,140 @@
+ZTAP local performance comparison, 2026-12-01 (America/Toronto)
+Runtime baseline: 949f325f891051bf1f2a2c0b382cdf697d27012a
+Candidate SHA-256 of git diff HEAD -- internal .github/workflows/migration-ci.yml: e0ecbcf38b88aaa822ba2e88161b6b23e885b22176fd238b13e3fb11154a7fa2
+Go 1.27.4, linux/arm64, OrbStack 7.2.12-orbstack-00394-gbecdd6130068
+GOMAXPROCS=2, cpuset 0,1. Benchmarks: -benchmem -benchtime=350ms -count=5.
+
+before
+
+BenchmarkCompileReferenceFixture-2   	     595	    687386 ns/op	  734068 B/op	    3826 allocs/op
+BenchmarkCompileReferenceFixture-2   	     607	    693009 ns/op	  737484 B/op	    3827 allocs/op
+BenchmarkCompileReferenceFixture-2   	     571	   1244485 ns/op	  735545 B/op	    3826 allocs/op
+BenchmarkCompileReferenceFixture-2   	     531	    830027 ns/op	  736027 B/op	    3826 allocs/op
+BenchmarkCompileReferenceFixture-2   	     591	    717164 ns/op	  733515 B/op	    3826 allocs/op
+BenchmarkLoadExample-2               	   31152	     12095 ns/op	   16750 B/op	     211 allocs/op
+BenchmarkLoadExample-2               	   36376	     11746 ns/op	   16750 B/op	     211 allocs/op
+BenchmarkLoadExample-2               	   32091	     15625 ns/op	   16723 B/op	     211 allocs/op
+BenchmarkLoadExample-2               	   35463	     12441 ns/op	   16742 B/op	     211 allocs/op
+BenchmarkLoadExample-2               	   34918	     12386 ns/op	   16733 B/op	     211 allocs/op
+BenchmarkEncodeReference-2   	     967	    417510 ns/op	  298057 B/op	      62 allocs/op
+BenchmarkEncodeReference-2   	    1023	    413849 ns/op	  298056 B/op	      62 allocs/op
+BenchmarkEncodeReference-2   	    1020	    415027 ns/op	  298056 B/op	      62 allocs/op
+BenchmarkEncodeReference-2   	     980	    414785 ns/op	  298056 B/op	      62 allocs/op
+BenchmarkEncodeReference-2   	    1021	    412746 ns/op	  298056 B/op	      62 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     316	   1396926 ns/op	 1209575 B/op	    7408 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     296	   1480212 ns/op	 1210340 B/op	    7409 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     282	   1787553 ns/op	 1210031 B/op	    7408 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     304	   1356524 ns/op	 1211336 B/op	    7409 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     325	   1380110 ns/op	 1210274 B/op	    7409 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     274	   1384028 ns/op	 1211934 B/op	    7430 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     307	   1513771 ns/op	 1212162 B/op	    7431 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     302	   1371815 ns/op	 1212001 B/op	    7430 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     315	   1354007 ns/op	 1212515 B/op	    7431 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     307	   1376566 ns/op	 1210465 B/op	    7430 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     295	   1340884 ns/op	 1212720 B/op	    7425 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     326	   1306666 ns/op	 1213245 B/op	    7426 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     326	   1300567 ns/op	 1212222 B/op	    7425 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     324	   1305571 ns/op	 1204701 B/op	    7425 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     319	   1342825 ns/op	 1212421 B/op	    7425 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     152	   2739349 ns/op	 2039675 B/op	   24409 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     156	   2701810 ns/op	 2040958 B/op	   24410 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     154	   2702057 ns/op	 2039609 B/op	   24410 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     152	   2697182 ns/op	 2038688 B/op	   24409 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     154	   2702959 ns/op	 2040807 B/op	   24410 allocs/op
+BenchmarkNativeInformerStartup-2                          	       4	 102408785 ns/op	   66556 B/op	     686 allocs/op
+BenchmarkNativeInformerStartup-2                          	       4	 101622036 ns/op	   67260 B/op	     686 allocs/op
+BenchmarkNativeInformerStartup-2                          	       4	 101840598 ns/op	   64744 B/op	     681 allocs/op
+BenchmarkNativeInformerStartup-2                          	       4	 102249514 ns/op	   64792 B/op	     681 allocs/op
+BenchmarkNativeInformerStartup-2                          	       4	 100698955 ns/op	   65196 B/op	     685 allocs/op
+
+Phase 5 agent samples, two runs per revision (before/after, then after/before).
+activation_samples_ms: [219.742082, 212.325513, 209.058811]
+reconcile_samples_ms: [56.694726, 11.811394, 10.865938]
+event_samples_ms: [104.025969, 103.35747, 106.882297]
+activation_samples_ms: [212.214139, 215.424715, 211.84918]
+reconcile_samples_ms: [64.066461, 13.277058, 16.470511]
+event_samples_ms: [103.36722, 104.324551, 104.091344]
+
+Phase 5 engine, packet, and flow gates.
+apply_samples_ms: [6.256071, 6.245822, 5.942906]
+apply_p95_ms: 6.256071
+baseline_latency_p99_us: [5.125, 4.166, 4.167]
+enforced_latency_p99_us: [8.25, 5.125, 6.583]
+latency_delta_p99_us: 3.125
+baseline_tcp_mbps: [82858.42824257592, 89614.84774306437, 84516.58912716869]
+enforced_tcp_mbps: [87621.84931100383, 81325.00749685118, 83855.03633735944]
+max_throughput_regression_percent: 9.250520929278457
+delivered_events: 9740
+rate_limited_events: 50360
+ring_full_events: 0
+accounting_balanced: True
+
+after
+
+BenchmarkCompileReferenceFixture-2   	    1213	    341247 ns/op	  471014 B/op	    3893 allocs/op
+BenchmarkCompileReferenceFixture-2   	    1254	    355340 ns/op	  470963 B/op	    3893 allocs/op
+BenchmarkCompileReferenceFixture-2   	    1248	    337707 ns/op	  469480 B/op	    3892 allocs/op
+BenchmarkCompileReferenceFixture-2   	    1236	    337599 ns/op	  470112 B/op	    3892 allocs/op
+BenchmarkCompileReferenceFixture-2   	    1233	    340849 ns/op	  470597 B/op	    3892 allocs/op
+BenchmarkLoadExample-2               	   37083	     10860 ns/op	   13846 B/op	     186 allocs/op
+BenchmarkLoadExample-2               	   39260	     10693 ns/op	   13846 B/op	     186 allocs/op
+BenchmarkLoadExample-2               	   39566	     10634 ns/op	   13839 B/op	     186 allocs/op
+BenchmarkLoadExample-2               	   38592	     10746 ns/op	   13841 B/op	     186 allocs/op
+BenchmarkLoadExample-2               	   39386	     10675 ns/op	   13848 B/op	     186 allocs/op
+BenchmarkEncodeReference-2   	    7332	     49985 ns/op	   98904 B/op	      11 allocs/op
+BenchmarkEncodeReference-2   	    7953	     52230 ns/op	   98904 B/op	      11 allocs/op
+BenchmarkEncodeReference-2   	    8370	     52495 ns/op	   98904 B/op	      11 allocs/op
+BenchmarkEncodeReference-2   	    7737	     49822 ns/op	   98904 B/op	      11 allocs/op
+BenchmarkEncodeReference-2   	    8232	     50508 ns/op	   98904 B/op	      11 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     388	   1081890 ns/op	  959714 B/op	    7537 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     397	   1200624 ns/op	  959914 B/op	    7537 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     375	   1034849 ns/op	  951432 B/op	    7537 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     402	   1052245 ns/op	  959504 B/op	    7537 allocs/op
+BenchmarkNativeSnapshotReconciliation/unchanged-2         	     410	   1065709 ns/op	  959617 B/op	    7537 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     411	   1088482 ns/op	  961500 B/op	    7559 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     380	   1149913 ns/op	  961193 B/op	    7559 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     375	   1085839 ns/op	  961739 B/op	    7559 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     390	   1083105 ns/op	  961214 B/op	    7559 allocs/op
+BenchmarkNativeSnapshotReconciliation/policy-change-2     	     426	   1032881 ns/op	  961562 B/op	    7559 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     411	   1027385 ns/op	  962127 B/op	    7554 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     393	   1009954 ns/op	  962259 B/op	    7554 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     404	   1030665 ns/op	  962258 B/op	    7554 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     366	   1065619 ns/op	  962673 B/op	    7554 allocs/op
+BenchmarkNativeSnapshotReconciliation/pod-churn-2         	     400	   1023570 ns/op	  962482 B/op	    7554 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     249	   1698811 ns/op	 1758321 B/op	   23788 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     222	   1702980 ns/op	 1759526 B/op	   23789 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     249	   1773218 ns/op	 1767501 B/op	   23788 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     231	   1673343 ns/op	 1767738 B/op	   23789 allocs/op
+BenchmarkNativeSnapshotReconciliation/selectors-2         	     250	   1764484 ns/op	 1767623 B/op	   23789 allocs/op
+BenchmarkNativeInformerStartup-2                          	    1984	    423414 ns/op	   64902 B/op	     688 allocs/op
+BenchmarkNativeInformerStartup-2                          	    2713	    219061 ns/op	   65008 B/op	     688 allocs/op
+BenchmarkNativeInformerStartup-2                          	    1093	    416532 ns/op	   64865 B/op	     688 allocs/op
+BenchmarkNativeInformerStartup-2                          	    1350	    435223 ns/op	   64794 B/op	     687 allocs/op
+BenchmarkNativeInformerStartup-2                          	    1044	    446786 ns/op	   64737 B/op	     687 allocs/op
+
+Phase 5 agent samples, two runs per revision (before/after, then after/before).
+activation_samples_ms: [110.347707, 103.934386, 107.119422]
+reconcile_samples_ms: [70.085283, 6.899278, 6.09553]
+event_samples_ms: [101.585724, 104.091302, 107.514921]
+activation_samples_ms: [111.655121, 108.428461, 111.75283]
+reconcile_samples_ms: [65.999124, 6.542238, 7.05957]
+event_samples_ms: [101.783182, 103.215221, 105.560175]
+
+Phase 5 engine, packet, and flow gates.
+apply_samples_ms: [4.517033, 4.87045, 4.438575]
+apply_p95_ms: 4.87045
+baseline_latency_p99_us: [4.875, 4.541, 5.458]
+enforced_latency_p99_us: [4.583, 4.666, 4.625]
+latency_delta_p99_us: 0.125
+baseline_tcp_mbps: [90497.50372218592, 90911.67834885778, 91722.4671315869]
+enforced_tcp_mbps: [96781.47751108638, 112632.74442185774, 91410.45007566753]
+max_throughput_regression_percent: 0.34017516719404567
+delivered_events: 10039
+rate_limited_events: 50057
+ring_full_events: 0
+accounting_balanced: True
+
+CI compatibility image, one local build per method, after building the dev image.
+Existing repository Dockerfile with warm dependencies and new default-metadata binary: 2.455 s
+FROM the local dev image with only the compatibility label overridden: 0.385 s
+Image IDs differed, RootFS.Layers matched, version output matched, and the example validated.

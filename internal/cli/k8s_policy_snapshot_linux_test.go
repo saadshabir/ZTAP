@@ -453,7 +453,7 @@ func TestNativeAgentInformerRelistSignalsDirtyQueue(t *testing.T) {
 	source := cachetesting.NewFakeControllerSource()
 	informer := cache.NewSharedIndexInformer(source, &corev1.Pod{}, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	dirty := make(chan struct{}, 1)
-	if err := replaceNativeAgentHandler(informer, dirty); err != nil {
+	if _, err := replaceNativeAgentHandler(informer, dirty); err != nil {
 		t.Fatalf("register informer handler: %v", err)
 	}
 
@@ -556,7 +556,7 @@ func TestNativeAgentRelistReconcilesUpdatedPodSnapshot(t *testing.T) {
 	source := cachetesting.NewFakeControllerSource()
 	podInformer := cache.NewSharedIndexInformer(source, &corev1.Pod{}, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	dirty := make(chan struct{}, 1)
-	if err := replaceNativeAgentHandler(podInformer, dirty); err != nil {
+	if _, err := replaceNativeAgentHandler(podInformer, dirty); err != nil {
 		t.Fatalf("register pod informer handler: %v", err)
 	}
 
@@ -697,7 +697,7 @@ func TestNativeAgentPolicyInformerConvergesAddUpdateDeleteRelist(t *testing.T) {
 		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 	)
 	dirty := make(chan struct{}, 1)
-	if err := replaceNativeAgentHandler(policyInformer, dirty); err != nil {
+	if _, err := replaceNativeAgentHandler(policyInformer, dirty); err != nil {
 		t.Fatalf("register policy informer handler: %v", err)
 	}
 
