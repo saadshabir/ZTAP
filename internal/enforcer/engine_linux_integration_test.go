@@ -1256,6 +1256,36 @@ func TestLinuxEngineKernelMapWriteFailurePreservesActivePackets(t *testing.T) {
 	}
 }
 
+func TestHashMapBatchCleanupPreservesOtherSlot(t *testing.T) {
+	requireLinuxEBPFRoot(t)
+	const subjects = policyRuleBatchSize + 3
+	m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 16, ValueSize: 1, MaxEntries: 2 * subjects})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	for id := uint64(1); id <= subjects; id++ {
+		for slot := range uint32(2) {
+			key := subjectStateKey{CgroupID: id, Slot: slot}
+			if err := m.Put(key, uint8(1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := clearSlotMap[uint8](m, "workload_class", 2*subjects, func(key subjectStateKey) bool { return key.Slot == 0 }); err != nil {
+		t.Fatal(err)
+	}
+	for id := uint64(1); id <= subjects; id++ {
+		var value uint8
+		if err := m.Lookup(subjectStateKey{CgroupID: id}, &value); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Fatalf("retired cgroup %d lookup returned %v", id, err)
+		}
+		if err := m.Lookup(subjectStateKey{CgroupID: id, Slot: 1}, &value); err != nil || value != 1 {
+			t.Fatalf("active cgroup %d value=%d error=%v", id, value, err)
+		}
+	}
+}
+
 func TestLinuxEngineRollsBackPartialRuleBatch(t *testing.T) {
 	requireLinuxEBPFRoot(t)
 

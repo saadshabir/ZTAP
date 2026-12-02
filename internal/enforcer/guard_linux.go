@@ -99,22 +99,6 @@ func guardPinName(id uint64, direction int) string {
 	return "guard_" + strconv.FormatUint(id, 10) + "_" + [3]string{"egress", "ingress", "socket"}[direction]
 }
 
-func clearClassifiedMap(m *ebpf.Map, slot uint32) error {
-	var keys []subjectStateKey
-	var key subjectStateKey
-	var value uint8
-	iter := m.Iterate()
-	for iter.Next(&key, &value) {
-		if key.Slot == slot {
-			keys = append(keys, key)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return err
-	}
-	return deleteMapKeys(m, "workload_class", keys)
-}
-
 func (s *linuxEngineStore) recoverGuardLinks(spec *ebpf.CollectionSpec) error {
 	var id uint64
 	var owner durableGuardOwner

@@ -2,6 +2,7 @@ package policy
 
 import (
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -673,5 +674,22 @@ func TestExpandNativeIPBlockRejectsLargeExpansion(t *testing.T) {
 	_, err := ExpandNativeIPBlock(NativeIPBlock{CIDR: "10.0.0.0/8", Except: excepts})
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("error = %v, want expansion-cap error", err)
+	}
+}
+
+func BenchmarkLoadExample(b *testing.B) {
+	data, err := os.ReadFile("../../examples/native/default-deny.yaml")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		policies, err := LoadNativePoliciesFromBytes(data)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(policies) != 1 {
+			b.Fatalf("loaded %d policies, want 1", len(policies))
+		}
 	}
 }

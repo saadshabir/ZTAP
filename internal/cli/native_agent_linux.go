@@ -170,26 +170,26 @@ func runNativeKubernetesAgent(ctx context.Context, client nativeKubernetesClient
 	dirty := make(chan struct{}, 1)
 	// The informer callbacks never block cache workers, even during a slow
 	// apply; bursts collapse into one pending reconciliation.
+	checkers := make([]cache.DoneChecker, 0, len(informers))
 	for name, informer := range map[string]cache.SharedIndexInformer{
 		"network policy": policyInformer,
 		"pod":            podInformer,
 		"namespace":      namespaceInformer,
 		"node":           nodeInformer,
 	} {
-		if err := replaceNativeAgentHandler(informer, dirty); err != nil {
+		registration, err := replaceNativeAgentHandler(informer, dirty)
+		if err != nil {
 			return fmt.Errorf("register %s dirty signal: %w", name, err)
 		}
+		// Initial Add callbacks must finish before the first snapshot drains
+		// their signals. Each registration also waits for its store to sync.
+		checkers = append(checkers, registration.HasSyncedChecker())
 	}
 
 	for _, informer := range informers {
 		informerWorkers.Go(func() { informer.Run(informerCtx.Done()) })
 	}
-	if err := waitForNativeAgentCacheSync(ctx, nativeAgentCacheSyncMax,
-		policyInformer.HasSynced,
-		podInformer.HasSynced,
-		namespaceInformer.HasSynced,
-		nodeInformer.HasSynced,
-	); err != nil {
+	if err := waitForNativeAgentCacheSync(ctx, nativeAgentCacheSyncMax, checkers...); err != nil {
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
@@ -215,7 +215,7 @@ func runNativeKubernetesAgent(ctx context.Context, client nativeKubernetesClient
 	return runNativeAgentReconciliation(ctx, dirty, status.errorsCh(), status, options, reconcile)
 }
 
-func waitForNativeAgentCacheSync(ctx context.Context, timeout time.Duration, synced ...cache.InformerSynced) error {
+func waitForNativeAgentCacheSync(ctx context.Context, timeout time.Duration, synced ...cache.DoneChecker) error {
 	if ctx == nil {
 		return errors.New("native agent cache sync context is nil")
 	}
@@ -225,17 +225,15 @@ func waitForNativeAgentCacheSync(ctx context.Context, timeout time.Duration, syn
 	if len(synced) == 0 {
 		return errors.New("native agent cache sync requires at least one informer")
 	}
-	for index, syncFunc := range synced {
-		if syncFunc == nil {
+	for index, checker := range synced {
+		if checker == nil {
 			return fmt.Errorf("native agent cache sync informer %d is nil", index)
 		}
 	}
 	syncCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if cache.WaitForCacheSync(syncCtx.Done(), synced...) {
-		// A final caller check prevents a callback that reports synchronized at
-		// the same moment as shutdown from allowing startup to continue into
-		// engine and HTTP state creation.
+	if cache.WaitFor(syncCtx, "", synced...) {
+		// Shutdown takes precedence if it coincides with the final sync notification.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -431,8 +429,8 @@ func waitNativeAgentDebounce(ctx context.Context, dirty <-chan struct{}) bool {
 
 // replaceNativeAgentHandler keeps event handlers tiny and non-blocking. The
 // bounded channel is attached directly to each informer.
-func replaceNativeAgentHandler(informer cache.SharedIndexInformer, dirty chan<- struct{}) error {
-	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+func replaceNativeAgentHandler(informer cache.SharedIndexInformer, dirty chan<- struct{}) (cache.ResourceEventHandlerRegistration, error) {
+	return informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(any) { signalNativeAgentDirty(dirty) },
 		UpdateFunc: func(old, current any) {
 			if nativeObjectChanged(old, current) {
@@ -441,7 +439,6 @@ func replaceNativeAgentHandler(informer cache.SharedIndexInformer, dirty chan<- 
 		},
 		DeleteFunc: func(any) { signalNativeAgentDirty(dirty) },
 	})
-	return err
 }
 
 func signalNativeAgentDirty(dirty chan<- struct{}) {
