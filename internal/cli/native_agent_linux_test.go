@@ -136,8 +136,41 @@ func TestNextNativeAgentRetryDelayUsesCappedExponentialBackoff(t *testing.T) {
 	}
 }
 
+type testCacheSync func() <-chan struct{}
+
+func (s testCacheSync) Done() <-chan struct{} { return s() }
+func (s testCacheSync) Name() string          { return "test informer" }
+
+func TestNativeCacheSyncWakesWhenLastInformerIsReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first, last := make(chan struct{}), make(chan struct{})
+		result := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			result <- waitForNativeAgentCacheSync(t.Context(), time.Minute,
+				testCacheSync(func() <-chan struct{} { return first }),
+				testCacheSync(func() <-chan struct{} { return last }),
+			)
+		}()
+		close(first)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("sync returned before the last informer was ready: %v", err)
+		default:
+		}
+		close(last)
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("sync waited an additional %s after readiness", elapsed)
+		}
+	})
+}
+
 func TestWaitForNativeAgentCacheSyncTimesOut(t *testing.T) {
-	err := waitForNativeAgentCacheSync(context.Background(), 10*time.Millisecond, func() bool { return false })
+	err := waitForNativeAgentCacheSync(context.Background(), 10*time.Millisecond, testCacheSync(func() <-chan struct{} { return nil }))
 	if err == nil || !strings.Contains(err.Error(), "failed to sync within") {
 		t.Fatalf("cache sync error = %v, want bounded timeout failure", err)
 	}
@@ -146,7 +179,7 @@ func TestWaitForNativeAgentCacheSyncTimesOut(t *testing.T) {
 func TestWaitForNativeAgentCacheSyncPreservesCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := waitForNativeAgentCacheSync(ctx, time.Minute, func() bool { return false })
+	err := waitForNativeAgentCacheSync(ctx, time.Minute, testCacheSync(func() <-chan struct{} { return nil }))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cache sync cancellation error = %v, want context.Canceled", err)
 	}
@@ -155,10 +188,10 @@ func TestWaitForNativeAgentCacheSyncPreservesCancellation(t *testing.T) {
 func TestWaitForNativeAgentCacheSyncRechecksCancellationAfterSuccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err := waitForNativeAgentCacheSync(ctx, time.Minute, func() bool {
+	err := waitForNativeAgentCacheSync(ctx, time.Minute, testCacheSync(func() <-chan struct{} {
 		cancel()
-		return true
-	})
+		return ctx.Done()
+	}))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cache sync cancellation after success = %v, want context.Canceled", err)
 	}

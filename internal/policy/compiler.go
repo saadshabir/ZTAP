@@ -156,13 +156,12 @@ func (e ResolutionError) Error() string {
 
 type subjectState struct {
 	subject Subject
-	podKey  string
+	rules   map[ruleKey]struct{}
 }
 
 // ruleKey keeps deduplication keys free of netip.Prefix's IPv6 and zone state.
 // Peers have already been resolved to canonical IPv4 prefixes by addRules.
 type ruleKey struct {
-	cgroupID         uint64
 	peer             [4]byte
 	port             uint16
 	prefixBits       uint8
@@ -171,11 +170,73 @@ type ruleKey struct {
 	portWildcardBits uint8
 }
 
+// Each index covers one namespace, or all namespaces for cross-namespace peers.
+type podIndex struct {
+	pods    []*ResolvedPod
+	byLabel map[string]map[string][]*ResolvedPod
+}
+
+func indexPods(pods []ResolvedPod, namespace string) *podIndex {
+	if namespace != "" {
+		// normalizeResolutionInput sorts by namespace, then name.
+		start := sort.Search(len(pods), func(i int) bool { return pods[i].Namespace >= namespace })
+		pods = pods[start:]
+	}
+	idx := &podIndex{byLabel: make(map[string]map[string][]*ResolvedPod)}
+	for i := range pods {
+		pod := &pods[i]
+		if namespace != "" && pod.Namespace != namespace {
+			break
+		}
+		if !pod.HostNetwork {
+			idx.pods = append(idx.pods, pod)
+		}
+	}
+	return idx
+}
+
+func (s *compileState) podCandidates(namespace string, selector *NativeLabelSelector) []*ResolvedPod {
+	if s.podIndexes == nil {
+		s.podIndexes = make(map[string]*podIndex)
+	}
+	idx := s.podIndexes[namespace]
+	if idx == nil {
+		idx = indexPods(s.input.Pods, namespace)
+		s.podIndexes[namespace] = idx
+	}
+	candidates := idx.pods
+	if selector == nil || len(candidates) == 0 {
+		return candidates
+	}
+	for key, value := range selector.MatchLabels {
+		byValue, seen := idx.byLabel[key]
+		if !seen {
+			// Let the caller's full selector handle a key used only once.
+			idx.byLabel[key] = nil
+			continue
+		}
+		if byValue == nil {
+			byValue = make(map[string][]*ResolvedPod)
+			for _, pod := range idx.pods {
+				if label, ok := pod.Labels[key]; ok {
+					byValue[label] = append(byValue[label], pod)
+				}
+			}
+			idx.byLabel[key] = byValue
+		}
+		if matches := byValue[value]; len(matches) < len(candidates) {
+			candidates = matches
+		}
+	}
+	return candidates
+}
+
 type compileState struct {
+	podIndexes map[string]*podIndex
 	input      ResolutionInput
 	namespaces map[string]map[string]string
 	subjects   map[uint64]*subjectState
-	rules      map[ruleKey]struct{}
+	ruleCount  int
 	bypasses   int
 	rejected   []RejectedPolicy
 }
@@ -193,7 +254,6 @@ func CompileNativePolicies(policies []NativeNetworkPolicy, input ResolutionInput
 		input:      normalized,
 		namespaces: namespaces,
 		subjects:   make(map[uint64]*subjectState),
-		rules:      make(map[ruleKey]struct{}),
 		bypasses:   len(normalized.NodeIPs),
 	}
 	if observed := state.ruleEntryCount(); observed > MaxPolicyRules {
@@ -247,7 +307,7 @@ func normalizeResolutionInput(input ResolutionInput) (ResolutionInput, map[strin
 			normalized.NodeIPs = append(normalized.NodeIPs, address)
 		}
 	}
-	normalized.NodeIPs = uniqueSortedAddrs(normalized.NodeIPs)
+	normalized.NodeIPs = sortUniqueAddrs(normalized.NodeIPs)
 	if len(normalized.NodeIPs) == 0 {
 		return ResolutionInput{}, nil, ResolutionError{Field: "nodeIPs", Message: "must contain at least one IPv4 Node address"}
 	}
@@ -293,7 +353,7 @@ func normalizeResolutionInput(input ResolutionInput) (ResolutionInput, map[strin
 			}
 			pod.PodIPs[j] = address.Unmap()
 		}
-		pod.PodIPs = uniqueSortedAddrs(pod.PodIPs)
+		pod.PodIPs = sortUniqueAddrs(pod.PodIPs)
 		pod.CgroupIDs = uniqueSortedUint64(pod.CgroupIDs)
 		if pod.CgroupResolutionFailure > CgroupResolutionFailureUnsupportedRuntime {
 			return ResolutionInput{}, nil, ResolutionError{
@@ -312,7 +372,10 @@ func normalizeResolutionInput(input ResolutionInput) (ResolutionInput, map[strin
 		}
 	}
 	sort.Slice(normalized.Pods, func(i, j int) bool {
-		return podKey(normalized.Pods[i]) < podKey(normalized.Pods[j])
+		if normalized.Pods[i].Namespace != normalized.Pods[j].Namespace {
+			return normalized.Pods[i].Namespace < normalized.Pods[j].Namespace
+		}
+		return normalized.Pods[i].Name < normalized.Pods[j].Name
 	})
 	return normalized, namespaces, nil
 }
@@ -369,9 +432,8 @@ func (s *compileState) selectedLocalPods(policy *NativeNetworkPolicy) ([]*Resolv
 	}
 	namespace := nativePolicyNamespace(policy)
 	selected := make([]*ResolvedPod, 0)
-	for i := range s.input.Pods {
-		pod := &s.input.Pods[i]
-		if !pod.Local || pod.HostNetwork || pod.Namespace != namespace {
+	for _, pod := range s.podCandidates(namespace, policy.Spec.PodSelector) {
+		if !pod.Local {
 			continue
 		}
 		if selector.Matches(labels.Set(pod.Labels)) {
@@ -383,9 +445,8 @@ func (s *compileState) selectedLocalPods(policy *NativeNetworkPolicy) ([]*Resolv
 
 func (s *compileState) localPodsInNamespace(namespace string) []*ResolvedPod {
 	result := make([]*ResolvedPod, 0)
-	for i := range s.input.Pods {
-		pod := &s.input.Pods[i]
-		if pod.Local && !pod.HostNetwork && pod.Namespace == namespace {
+	for _, pod := range s.podCandidates(namespace, nil) {
+		if pod.Local {
 			result = append(result, pod)
 		}
 	}
@@ -407,16 +468,18 @@ func (s *compileState) addSelectedSubjects(pods []*ResolvedPod, isolated, quaran
 				Message: "contains a running container with an unsupported runtime identity",
 			}
 		}
-		ipv4 := make([]netip.Addr, 0, len(pod.PodIPs))
-		for _, address := range pod.PodIPs {
-			if address.Is4() {
-				ipv4 = append(ipv4, address)
-			}
-		}
 		for _, cgroupID := range pod.CgroupIDs {
 			entry, exists := s.subjects[cgroupID]
 			if !exists {
-				entry = &subjectState{subject: Subject{CgroupID: cgroupID, PodIPs: uniqueSortedAddrs(ipv4)}, podKey: podKey(*pod)}
+				// normalizeResolutionInput already checked exclusive cgroup
+				// ownership and sorted and deduplicated these addresses.
+				var ipv4 []netip.Addr
+				for _, address := range pod.PodIPs {
+					if address.Is4() {
+						ipv4 = append(ipv4, address)
+					}
+				}
+				entry = &subjectState{subject: Subject{CgroupID: cgroupID, PodIPs: ipv4}}
 				s.subjects[cgroupID] = entry
 				s.bypasses += len(entry.subject.PodIPs)
 				if len(s.subjects) > MaxPolicySubjects {
@@ -425,8 +488,6 @@ func (s *compileState) addSelectedSubjects(pods []*ResolvedPod, isolated, quaran
 				if observed := s.ruleEntryCount(); observed > MaxPolicyRules {
 					return CapacityError{Resource: "rule", Observed: observed, Allowed: MaxPolicyRules}
 				}
-			} else if entry.podKey != podKey(*pod) {
-				return ResolutionError{Field: fmt.Sprintf("cgroupID[%d]", cgroupID), Message: "belongs to multiple pods"}
 			}
 			entry.subject.Isolated |= isolated
 			entry.subject.Quarantined |= quarantined
@@ -519,18 +580,22 @@ func (s *compileState) addNamedPort(subjects []*ResolvedPod, peers resolvedRuleP
 func (s *compileState) addPortBlock(subjects []*ResolvedPod, prefixes []netip.Prefix, rule ruleKey) error {
 	for _, pod := range subjects {
 		for _, cgroupID := range pod.CgroupIDs {
-			rule.cgroupID = cgroupID
+			entry := s.subjects[cgroupID]
+			if entry.rules == nil {
+				entry.rules = make(map[ruleKey]struct{}, min(len(prefixes), MaxPolicyRules))
+			}
 			for _, prefix := range prefixes {
 				rule.peer = prefix.Addr().As4()
 				rule.prefixBits = uint8(prefix.Bits()) // #nosec G115 -- resolved prefixes are IPv4.
-				if _, exists := s.rules[rule]; exists {
+				if _, exists := entry.rules[rule]; exists {
 					continue
 				}
 				observed := s.ruleEntryCount() + 1
 				if observed > MaxPolicyRules {
 					return CapacityError{Resource: "rule", Observed: observed, Allowed: MaxPolicyRules}
 				}
-				s.rules[rule] = struct{}{}
+				entry.rules[rule] = struct{}{}
+				s.ruleCount++
 			}
 		}
 	}
@@ -581,22 +646,18 @@ func (s *compileState) resolvePeers(policy *NativeNetworkPolicy, peers []NativeP
 			}
 		}
 
-		policyNamespace := nativePolicyNamespace(policy)
-		for _, pod := range s.input.Pods {
-			if pod.HostNetwork || !podSelector.Matches(labels.Set(pod.Labels)) {
+		var policyNamespace string
+		if namespaceSelector == nil {
+			policyNamespace = nativePolicyNamespace(policy)
+		}
+		for _, pod := range s.podCandidates(policyNamespace, peer.PodSelector) {
+			if !podSelector.Matches(labels.Set(pod.Labels)) {
 				continue
 			}
-			if namespaceSelector == nil {
-				if pod.Namespace != policyNamespace {
-					continue
-				}
-			} else {
+			if namespaceSelector != nil {
 				namespaceLabels, exists := s.namespaces[pod.Namespace]
 				if !exists {
-					return resolvedRulePeers{}, ResolutionError{
-						Field:   fmt.Sprintf("pods[%q].namespace", podKey(pod)),
-						Message: "has no matching namespace entry",
-					}
+					return resolvedRulePeers{}, ResolutionError{Field: fmt.Sprintf("pods[%q].namespace", podKey(*pod)), Message: "has no matching namespace entry"}
 				}
 				if !namespaceSelector.Matches(labels.Set(namespaceLabels)) {
 					continue
@@ -670,23 +731,24 @@ func (s *compileState) policySet() PolicySet {
 	if len(s.subjects) > 0 {
 		set.Subjects = make([]Subject, 0, len(s.subjects))
 	}
-	if len(s.rules) > 0 {
-		set.Rules = make([]Rule, 0, len(s.rules))
+	if s.ruleCount > 0 {
+		set.Rules = make([]Rule, 0, s.ruleCount)
 	}
 	for _, entry := range s.subjects {
-		subject := entry.subject
-		subject.PodIPs = append([]netip.Addr(nil), subject.PodIPs...)
-		set.Subjects = append(set.Subjects, subject)
+		set.Subjects = append(set.Subjects, entry.subject)
 	}
-	for key := range s.rules {
-		set.Rules = append(set.Rules, Rule{
-			CgroupID: key.cgroupID, Direction: key.direction,
-			Peer:     netip.PrefixFrom(netip.AddrFrom4(key.peer), int(key.prefixBits)),
-			Protocol: key.protocol, Port: key.port, PortWildcardBits: key.portWildcardBits,
-		})
+	slices.SortFunc(set.Subjects, func(a, b Subject) int { return cmp.Compare(a.CgroupID, b.CgroupID) })
+	for _, subject := range set.Subjects {
+		start := len(set.Rules)
+		for key := range s.subjects[subject.CgroupID].rules {
+			set.Rules = append(set.Rules, Rule{
+				CgroupID: subject.CgroupID, Direction: key.direction,
+				Peer:     netip.PrefixFrom(netip.AddrFrom4(key.peer), int(key.prefixBits)),
+				Protocol: key.protocol, Port: key.port, PortWildcardBits: key.portWildcardBits,
+			})
+		}
+		slices.SortFunc(set.Rules[start:], compareRules)
 	}
-	sort.Slice(set.Subjects, func(i, j int) bool { return set.Subjects[i].CgroupID < set.Subjects[j].CgroupID })
-	slices.SortFunc(set.Rules, compareRules)
 	return set
 }
 
@@ -694,7 +756,7 @@ func (s *compileState) policySet() PolicySet {
 // and by the documented node/self bypasses. Quarantine lives in subject state,
 // so quarantined cgroups consume the same subject entry as isolated cgroups.
 func (s *compileState) ruleEntryCount() int {
-	return len(s.rules) + s.bypasses
+	return s.ruleCount + s.bypasses
 }
 
 func policySetRuleEntryCount(set PolicySet) int {
@@ -788,7 +850,7 @@ func selectorForNative(selector *NativeLabelSelector) (labels.Selector, error) {
 	converted := &metav1.LabelSelector{MatchLabels: selector.MatchLabels}
 	for _, expression := range selector.MatchExpressions {
 		converted.MatchExpressions = append(converted.MatchExpressions, metav1.LabelSelectorRequirement{
-			Key: expression.Key, Operator: metav1.LabelSelectorOperator(expression.Operator), Values: append([]string(nil), expression.Values...),
+			Key: expression.Key, Operator: metav1.LabelSelectorOperator(expression.Operator), Values: expression.Values,
 		})
 	}
 	return metav1.LabelSelectorAsSelector(converted)
@@ -855,13 +917,9 @@ func podHasIPv6(pod ResolvedPod) bool {
 
 func podKey(pod ResolvedPod) string { return pod.Namespace + "/" + pod.Name }
 
-func uniqueSortedAddrs(values []netip.Addr) []netip.Addr {
-	result := make([]netip.Addr, len(values))
-	for i, value := range values {
-		result[i] = value.Unmap()
-	}
-	slices.SortFunc(result, netip.Addr.Compare)
-	return slices.Compact(result)
+func sortUniqueAddrs(values []netip.Addr) []netip.Addr {
+	slices.SortFunc(values, netip.Addr.Compare)
+	return slices.Compact(values)
 }
 
 func uniqueSortedPrefixes(values []netip.Prefix) []netip.Prefix {

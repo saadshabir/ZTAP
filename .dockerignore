@@ -4,7 +4,7 @@
 .github
 
 # Documentation
-*.md
+**/*.md
 docs/
 
 # Build artifacts
@@ -19,7 +19,9 @@ dist/
 vendor/
 
 # Test files and coverage
-*_test.go
+**/*_test.go
+**/testdata/
+internal/restartproof/
 *.test
 *.out
 coverage.*

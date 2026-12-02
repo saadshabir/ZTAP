@@ -433,7 +433,7 @@ jobs:
           # A distinct OCI image with the same compatible binary exercises
           # capability-only image replacement/rollback. The privileged kernel
           # gate separately changes actual BPF tags at directional checkpoints.
-          docker build --label org.opencontainers.image.version=restart-compatibility-gate -t ztap:compat-gate .
+          docker build --label org.opencontainers.image.version=restart-compatibility-gate -t ztap:compat-gate - <<< 'FROM ztap:dev'
           kind load docker-image ztap:compat-gate --name ztap
 
       - name: Check deployment prerequisites before installing the agent

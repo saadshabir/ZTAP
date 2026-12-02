@@ -144,3 +144,34 @@ func TestGeneratedEngineSpecContainsExpectedOwnedMaps(t *testing.T) {
 		t.Fatalf("active_config inner map = type %s, flags %#x, key %d, value %d, entries %d", inner.Type, inner.Flags, inner.KeySize, inner.ValueSize, inner.MaxEntries)
 	}
 }
+
+// The normal compiler output is ordered by cgroup. Each group of ten
+// subjects shares ten peers and one destination port in the reference fixture.
+func BenchmarkEncodeReference(b *testing.B) {
+	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}
+	for i := range 250 {
+		id := uint64(1000 + i)
+		set.Subjects = append(set.Subjects, policy.Subject{
+			CgroupID: id, Isolated: policy.DirectionEgress,
+			PodIPs: []netip.Addr{netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)})},
+		})
+		set.ClassifiedCgroups = append(set.ClassifiedCgroups, id)
+		for j := range 10 {
+			addr := netip.AddrFrom4([4]byte{198, 51, 100, byte((i/10)*10 + j + 1)})
+			set.Rules = append(set.Rules, policy.Rule{
+				CgroupID: id, Direction: policy.DirectionEgress, Protocol: policy.ProtocolTCP,
+				Port: uint16(10000 + i/10), Peer: netip.PrefixFrom(addr, 32),
+			})
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		encoded, err := encodePolicySet(0, set)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(encoded.Rules) != 2500 {
+			b.Fatalf("encoded %d rules, want 2500", len(encoded.Rules))
+		}
+	}
+}
