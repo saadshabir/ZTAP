@@ -94,20 +94,8 @@ check: build test vet lint vulncheck
 generate:
 	BPF2GO_CC="$(BPF2GO_CC)" GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) generate ./internal/enforcer/...
 
-# Compare the working-tree snapshot before and after regeneration so a dirty
-# source/binding pair is checked for reproducibility without comparing it to
-# the pre-Phase-5 bindings in HEAD.
 check-generated:
-	@set -eu; ztap_generated_tmp="$$(mktemp -d)"; \
-	trap 'rm -rf "$$ztap_generated_tmp"' EXIT; \
-	git diff --binary HEAD -- internal/enforcer/engine_bpfel.go internal/enforcer/engine_bpfeb.go > "$$ztap_generated_tmp/before.patch"; \
-	BPF2GO_CC="$(BPF2GO_CC)" GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) generate ./internal/enforcer/...; \
-	git diff --binary HEAD -- internal/enforcer/engine_bpfel.go internal/enforcer/engine_bpfeb.go > "$$ztap_generated_tmp/after.patch"; \
-	if ! cmp -s "$$ztap_generated_tmp/before.patch" "$$ztap_generated_tmp/after.patch"; then \
-		printf '%s\n' 'generated eBPF bindings changed during regeneration'; \
-		diff -u "$$ztap_generated_tmp/before.patch" "$$ztap_generated_tmp/after.patch" || true; \
-		exit 1; \
-	fi
+	BPF2GO_CC="$(BPF2GO_CC)" GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) run ./tools/bpfgen -check
 
 integration:
 	@test "$$($(GO) env GOOS)" = linux || { printf '%s\n' 'integration requires Linux'; exit 2; }
