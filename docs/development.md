@@ -68,10 +68,9 @@ Validation logs under `docs/evidence/` are eligible for normal Git commits.
 
 The build writes executables below `bin/`; it does not create generated
 executables in the repository root. `make check-generated` requires the
-configured clang binary (`BPF2GO_CC`, default `clang-18`). It snapshots the
-working-tree bindings before and after regeneration, so synchronized source
-and generated-binding changes can be checked before they are committed while
-stale bindings still fail the gate. `make check` runs the portable build,
+configured clang binary (`BPF2GO_CC`, default `clang-18`). It regenerates both
+endian variants in a temporary directory and compares their Go bindings and
+compressed objects with the working tree. `make check` runs the portable build,
 unit-test, vet, lint, and vulnerability targets; it does not include
 `check-generated`, `integration`, or `performance`.
 
@@ -250,10 +249,11 @@ handles. Tests remove their own enforcement explicitly before deleting fixtures.
 ## Generated code and review
 
 The only generated Go bindings retained by the product are the engine eBPF
-bindings under `internal/enforcer`. Review generated diffs together with the
-source change. The Makefile prefers an installed `clang-18`, then resolves the
-pinned Homebrew LLVM 18 locations on macOS; CI supplies the explicit
-`clang-18` binary. Before submitting a change, run:
+bindings under `internal/enforcer`. Each embeds a gzip-compressed, base64-encoded
+ELF built from `bpf/engine.c`, including its debug information. Review generated
+diffs together with the source change. The Makefile checks for `clang-18` on the
+path, then in the Homebrew LLVM 18 locations on macOS. CI uses `clang-18`.
+Before submitting a change, run:
 
 ```sh
 make fmt-check
