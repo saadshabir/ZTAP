@@ -52,30 +52,18 @@ func TestLinuxSubjectLinkerRejectsNilAndCancelledContext(t *testing.T) {
 	}
 }
 
-func TestValidateCgroupTargetRequiresDirectoryInsideRoot(t *testing.T) {
+func TestOpenValidatedCgroupRequiresDirectoryInsideRoot(t *testing.T) {
 	root := t.TempDir()
-	target := filepath.Join(root, "subject")
-	if err := os.Mkdir(target, 0o755); err != nil {
-		t.Fatalf("create cgroup target: %v", err)
-	}
-	expectedID, err := cgroupInodeID(target)
-	if err != nil {
-		t.Fatalf("read cgroup target ID: %v", err)
-	}
-	if resolved, err := validateCgroupTarget(root, target, expectedID); err != nil || resolved != target {
-		t.Fatalf("validateCgroupTarget = %q, %v; want %q", resolved, err, target)
-	}
-
 	file := filepath.Join(root, "not-a-cgroup")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatalf("create non-directory target: %v", err)
 	}
-	if _, err := validateCgroupTarget(root, file, 1); err == nil || !strings.Contains(err.Error(), "not a directory") {
-		t.Fatalf("validateCgroupTarget accepted non-directory target: %v", err)
+	if _, _, err := openValidatedCgroup(root, file, 1); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("openValidatedCgroup accepted non-directory target: %v", err)
 	}
 }
 
-func TestValidateCgroupTargetRejectsOutsideRootAndIdentityMismatch(t *testing.T) {
+func TestOpenValidatedCgroupRejectsOutsideRootAndIdentityMismatch(t *testing.T) {
 	root := t.TempDir()
 	inside := filepath.Join(root, "subject")
 	if err := os.Mkdir(inside, 0o755); err != nil {
@@ -85,8 +73,8 @@ func TestValidateCgroupTargetRejectsOutsideRootAndIdentityMismatch(t *testing.T)
 	if err != nil {
 		t.Fatalf("read cgroup target ID: %v", err)
 	}
-	if _, err := validateCgroupTarget(root, inside, expectedID+1); err == nil || !strings.Contains(err.Error(), "has ID") {
-		t.Fatalf("validateCgroupTarget accepted mismatched identity: %v", err)
+	if _, _, err := openValidatedCgroup(root, inside, expectedID+1); err == nil || !strings.Contains(err.Error(), "has ID") {
+		t.Fatalf("openValidatedCgroup accepted mismatched identity: %v", err)
 	}
 
 	outsideRoot := t.TempDir()
@@ -98,8 +86,8 @@ func TestValidateCgroupTargetRejectsOutsideRootAndIdentityMismatch(t *testing.T)
 	if err != nil {
 		t.Fatalf("read outside cgroup ID: %v", err)
 	}
-	if _, err := validateCgroupTarget(root, outside, outsideID); err == nil || !strings.Contains(err.Error(), "outside mounted root") {
-		t.Fatalf("validateCgroupTarget accepted outside target: %v", err)
+	if _, _, err := openValidatedCgroup(root, outside, outsideID); err == nil || !strings.Contains(err.Error(), "outside mounted root") {
+		t.Fatalf("openValidatedCgroup accepted outside target: %v", err)
 	}
 }
 

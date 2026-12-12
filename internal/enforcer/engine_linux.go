@@ -906,17 +906,6 @@ func rejectIncompatibleCgroupProgram(cgroup *os.File, attach ebpf.AttachType, ex
 	return nil
 }
 
-func validateCgroupTarget(root, target string, expectedID uint64) (string, error) {
-	cgroup, resolved, err := openValidatedCgroup(root, target, expectedID)
-	if err != nil {
-		return "", err
-	}
-	if err := cgroup.Close(); err != nil {
-		return "", fmt.Errorf("close validated cgroup %q: %w", resolved, err)
-	}
-	return resolved, nil
-}
-
 func openValidatedCgroup(root, target string, expectedID uint64) (*os.File, string, error) {
 	if !filepath.IsAbs(target) {
 		return nil, "", fmt.Errorf("cgroup path %q is not absolute", target)
