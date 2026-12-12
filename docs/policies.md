@@ -1,5 +1,11 @@
 # Policies
 
+The [offline decoder](../internal/policy/decode.go) checks YAML field names,
+duplicates, scalar types and required fields before creating Kubernetes
+`networking.k8s.io/v1` NetworkPolicy objects. It retains document and list
+positions for diagnostics. These objects and read-only informer objects
+use the [same semantic validator](../internal/policy/native.go) and compiler.
+
 ZTAP consumes native Kubernetes `networking.k8s.io/v1` `NetworkPolicy`
 objects. The node agent watches the cluster, resolves selectors and local
 container cgroups, then replaces the node-local eBPF policy snapshot

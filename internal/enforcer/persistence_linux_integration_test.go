@@ -25,6 +25,10 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/saadshabir/ZTAP/internal/policy"
 	"github.com/saadshabir/ZTAP/internal/restartproof"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func createEngineTestBPFFSRoot(t *testing.T) string {
@@ -86,25 +90,24 @@ func TestLinuxEnginePortRangesSurviveReopen(t *testing.T) {
 	end, outside := port(listeners[1]), port(listeners[2])
 	// Include an aligned block even if the allowed listeners are adjacent.
 	start := port(listeners[0]) &^ 3
-	peer := policy.NativePeer{IPBlock: &policy.NativeIPBlock{CIDR: "127.0.0.0/8"}}
-	portRange := policy.NativePort{Protocol: "UDP", Port: start, EndPort: &end}
+	peer := networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: "127.0.0.0/8"}}
+	portRange := networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt(start)), EndPort: new(int32(end))}
 	outsideEnd := outside | 1
-	otherPeerRange := policy.NativePort{Protocol: "UDP", Port: outside &^ 1, EndPort: &outsideEnd}
+	otherPeerRange := networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt(outside &^ 1)), EndPort: new(int32(outsideEnd))}
 	otherProtocolRange := otherPeerRange
-	otherProtocolRange.Protocol = "TCP"
+	otherProtocolRange.Protocol = new(corev1.ProtocolTCP)
 	native := policy.NativeNetworkPolicy{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata:   &policy.NativeObjectMeta{Name: "port-range"},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{},
-			Ingress:     []policy.NativeIngressRule{{From: []policy.NativePeer{peer}, Ports: []policy.NativePort{portRange}}},
-			Egress: []policy.NativeEgressRule{
-				{To: []policy.NativePeer{peer}, Ports: []policy.NativePort{portRange, otherProtocolRange}},
-				{To: []policy.NativePeer{{IPBlock: &policy.NativeIPBlock{CIDR: "192.0.2.0/24"}}}, Ports: []policy.NativePort{otherPeerRange}},
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "port-range"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{},
+				Ingress:     []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{peer}, Ports: []networkingv1.NetworkPolicyPort{portRange}}},
+				Egress: []networkingv1.NetworkPolicyEgressRule{
+					{To: []networkingv1.NetworkPolicyPeer{peer}, Ports: []networkingv1.NetworkPolicyPort{portRange, otherProtocolRange}},
+					{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "192.0.2.0/24"}}}, Ports: []networkingv1.NetworkPolicyPort{otherPeerRange}},
+				},
 			},
-		},
-	}
+		}}
 	input := policy.ResolutionInput{
 		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.1")},
 		Namespaces: []policy.ResolvedNamespace{{Name: "default"}},

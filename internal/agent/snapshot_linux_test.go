@@ -961,16 +961,15 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 		t.Fatalf("observations after removal = %v unresolved=%d, want no resolved entries and one unresolved container", observedAt, unresolved)
 	}
 
-	policyTypes := []string{"Ingress"}
+	policyTypes := []networkingv1.PolicyType{"Ingress"}
 	nativePolicy := policy.NativeNetworkPolicy{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata:   &policy.NativeObjectMeta{Namespace: "local", Name: "deny-api-ingress"},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "api"}},
-			PolicyTypes: &policyTypes,
-		},
-	}
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "local", Name: "deny-api-ingress"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				PolicyTypes: policyTypes,
+			},
+		}}
 	engine := &snapshotCapturingEngine{}
 	compiled, err := enforcer.ReconcileNativePolicySnapshot(context.Background(), engine, []policy.NativeNetworkPolicy{nativePolicy}, input)
 	if err != nil {
@@ -1045,16 +1044,15 @@ func TestBuildResolutionSnapshotMarksUnresolvedRunningContainerAndBlocksApply(t 
 		t.Fatalf("unresolved running containers = %d, want one", unresolved)
 	}
 
-	policyTypes := []string{"Ingress"}
+	policyTypes := []networkingv1.PolicyType{"Ingress"}
 	nativePolicy := policy.NativeNetworkPolicy{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata:   &policy.NativeObjectMeta{Namespace: "default", Name: "deny-api-ingress"},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "api"}},
-			PolicyTypes: &policyTypes,
-		},
-	}
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "deny-api-ingress"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				PolicyTypes: policyTypes,
+			},
+		}}
 	engine := &snapshotCapturingEngine{}
 	if _, err := enforcer.ReconcileNativePolicySnapshot(context.Background(), engine, []policy.NativeNetworkPolicy{nativePolicy}, input); err == nil {
 		t.Fatal("ReconcileNativePolicySnapshot accepted an unresolved selected running container")
@@ -1093,16 +1091,15 @@ func TestBuildResolutionSnapshotTreatsRunningContainerWithoutIDAsPending(t *test
 		t.Fatalf("unresolved running containers = %d, want zero for pending container ID", unresolved)
 	}
 
-	policyTypes := []string{"Egress"}
+	policyTypes := []networkingv1.PolicyType{"Egress"}
 	nativePolicy := policy.NativeNetworkPolicy{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata:   &policy.NativeObjectMeta{Namespace: "default", Name: "deny-api-egress"},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "api"}},
-			PolicyTypes: &policyTypes,
-		},
-	}
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "deny-api-egress"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				PolicyTypes: policyTypes,
+			},
+		}}
 	engine := &snapshotCapturingEngine{}
 	if _, err := enforcer.ReconcileNativePolicySnapshot(context.Background(), engine, []policy.NativeNetworkPolicy{nativePolicy}, input); err != nil {
 		t.Fatalf("ReconcileNativePolicySnapshot rejected pending container ID: %v", err)
@@ -1149,9 +1146,10 @@ func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
 		}
 		return input
 	}
-	rule := policy.NativeNetworkPolicy{Kind: policy.NativeNetworkPolicyKind, APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Metadata: &policy.NativeObjectMeta{Name: "isolate", Namespace: pod.Namespace},
-		Spec:     &policy.NativeNetworkPolicySpec{PodSelector: &policy.NativeLabelSelector{}}}
+	rule := policy.NativeNetworkPolicy{NetworkPolicy: &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "isolate", Namespace: pod.Namespace},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{}}}}
 	engine := &snapshotCapturingEngine{}
 	result, err := enforcer.ReconcileNativePolicySnapshot(t.Context(), engine, []policy.NativeNetworkPolicy{rule}, build())
 	if err != nil || len(result.Rejected) != 0 || len(engine.set.Subjects) != 1 {
@@ -1213,22 +1211,22 @@ func TestTerminalPeersCannotAuthorizeReusedIPs(t *testing.T) {
 					input.Pods[i].CgroupIDs = []uint64{42}
 				}
 			}
-			types := []string{"Ingress", "Egress"}
+			types := []networkingv1.PolicyType{"Ingress", "Egress"}
 			native := policy.NativeNetworkPolicy{
-				APIVersion: policy.NativeNetworkPolicyAPIVersion, Kind: policy.NativeNetworkPolicyKind,
-				Metadata: &policy.NativeObjectMeta{Namespace: "default", Name: "trusted-to-api"},
-				Spec: &policy.NativeNetworkPolicySpec{
-					PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "api"}}, PolicyTypes: &types,
-					Egress: []policy.NativeEgressRule{{
-						To:    []policy.NativePeer{{PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "trusted"}}}},
-						Ports: []policy.NativePort{{Protocol: "TCP", Port: 8443}},
-					}},
-					Ingress: []policy.NativeIngressRule{{
-						From:  []policy.NativePeer{{PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "trusted"}}}},
-						Ports: []policy.NativePort{{Protocol: "TCP", Port: 8443}},
-					}},
-				},
-			}
+				NetworkPolicy: &networkingv1.NetworkPolicy{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "trusted-to-api"},
+					Spec: networkingv1.NetworkPolicySpec{
+						PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}, PolicyTypes: types,
+						Egress: []networkingv1.NetworkPolicyEgressRule{{
+							To:    []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "trusted"}}}},
+							Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(8443))}},
+						}},
+						Ingress: []networkingv1.NetworkPolicyIngressRule{{
+							From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "trusted"}}}},
+							Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(8443))}},
+						}},
+					},
+				}}
 			input.Owners[42] = enforcer.WorkloadIdentity{CgroupID: 42, Device: 1, Path: "scope", PodUID: "api", ContainerID: strings.Repeat("a", 64)}
 			result, err := enforcer.ReconcileNativePolicySnapshot(t.Context(), nativeDryRunEngine{}, []policy.NativeNetworkPolicy{native}, input)
 			if err != nil {

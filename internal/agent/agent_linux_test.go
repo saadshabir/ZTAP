@@ -64,26 +64,26 @@ func TestNativeNetworkPolicyFromKubePreservesSupportedFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nativeNetworkPolicyFromKube returned error: %v", err)
 	}
-	if got.APIVersion != policy.NativeNetworkPolicyAPIVersion || got.Kind != policy.NativeNetworkPolicyKind {
-		t.Fatalf("identity = %s/%s, want %s/%s", got.APIVersion, got.Kind, policy.NativeNetworkPolicyAPIVersion, policy.NativeNetworkPolicyKind)
+	if got.NetworkPolicy != object {
+		t.Fatal("informer object was copied or replaced")
 	}
-	if got.Metadata == nil || got.Metadata.Namespace != "apps" || got.Metadata.Name != "dns-egress" {
-		t.Fatalf("metadata = %#v", got.Metadata)
+	if got.Namespace != "apps" || got.Name != "dns-egress" {
+		t.Fatalf("metadata = %#v", got.ObjectMeta)
 	}
-	if got.Metadata.Generation != 7 {
-		t.Fatalf("metadata generation = %d, want 7", got.Metadata.Generation)
+	if got.Generation != 7 {
+		t.Fatalf("metadata generation = %d, want 7", got.Generation)
 	}
-	if got.Spec == nil || got.Spec.PodSelector == nil || got.Spec.PodSelector.MatchLabels["app"] != "web" {
+	if got.Spec.PodSelector.MatchLabels["app"] != "web" {
 		t.Fatalf("pod selector = %#v", got.Spec)
 	}
-	if got.Spec.PolicyTypes == nil || len(*got.Spec.PolicyTypes) != 1 || (*got.Spec.PolicyTypes)[0] != "Egress" {
+	if got.Spec.PolicyTypes == nil || len(got.Spec.PolicyTypes) != 1 || (got.Spec.PolicyTypes)[0] != "Egress" {
 		t.Fatalf("policy types = %#v", got.Spec.PolicyTypes)
 	}
 	if len(got.Spec.Egress) != 1 || len(got.Spec.Egress[0].To) != 2 || got.Spec.Egress[0].To[1].IPBlock == nil {
 		t.Fatalf("egress peers = %#v", got.Spec.Egress)
 	}
 	nativePort := got.Spec.Egress[0].Ports[0]
-	if nativePort.Protocol != "UDP" || nativePort.Port != 53 || nativePort.EndPort == nil || *nativePort.EndPort != int(endPort) {
+	if *nativePort.Protocol != "UDP" || nativePort.Port.IntVal != 53 || nativePort.EndPort == nil || *nativePort.EndPort != endPort {
 		t.Fatalf("native port = %#v", nativePort)
 	}
 }
@@ -491,19 +491,18 @@ func (e *lastKnownGoodTestEngine) Apply(_ context.Context, candidate enforcer.Ca
 func (*lastKnownGoodTestEngine) Close() error { return nil }
 
 func TestNativeAgentReconciliationRetainsLastKnownGoodAfterApplyFailure(t *testing.T) {
-	policyTypes := []string{"Ingress"}
+	policyTypes := []networkingv1.PolicyType{"Ingress"}
 	nativePolicy := policy.NativeNetworkPolicy{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata: &policy.NativeObjectMeta{
-			Namespace: "default",
-			Name:      "deny-api-ingress",
-		},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "api"}},
-			PolicyTypes: &policyTypes,
-		},
-	}
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "deny-api-ingress",
+			},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				PolicyTypes: policyTypes,
+			},
+		}}
 	input := enforcer.ResolutionSnapshot{
 		Owners: map[uint64]enforcer.WorkloadIdentity{
 			42: {CgroupID: 42, Device: 1, Path: "scope", PodUID: "pod", ContainerID: strings.Repeat("a", 64)},

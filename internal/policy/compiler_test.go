@@ -8,31 +8,36 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestCompileNativePoliciesExpandsSelectorsPortsAndAdditiveUnion(t *testing.T) {
 	policies := []NativeNetworkPolicy{
-		nativePolicy("team-a", "web-egress", map[string]string{"app": "web"}, []string{"Egress"}, nil, []NativeEgressRule{
+		nativePolicy("team-a", "web-egress", map[string]string{"app": "web"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
 			{
-				To: []NativePeer{
-					{PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"app": "db"}}},
-					{NamespaceSelector: &NativeLabelSelector{MatchLabels: map[string]string{"tenant": "trusted"}}, PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"role": "dns"}}},
-					{IPBlock: &NativeIPBlock{CIDR: "203.0.113.0/24", Except: []string{"203.0.113.0/25"}}},
+				To: []networkingv1.NetworkPolicyPeer{
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}},
+					{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "trusted"}}, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "dns"}}},
+					{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.0/24", Except: []string{"203.0.113.0/25"}}},
 				},
-				Ports: []NativePort{{Protocol: "TCP", Port: 443}, {Protocol: "UDP", Port: 53}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}, {Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt(53))}},
 			},
 		}),
-		nativePolicy("team-a", "web-ingress", map[string]string{"app": "web"}, []string{"Ingress"}, []NativeIngressRule{
+		nativePolicy("team-a", "web-ingress", map[string]string{"app": "web"}, []string{"Ingress"}, []networkingv1.NetworkPolicyIngressRule{
 			{
-				From:  []NativePeer{{PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"app": "client"}}}},
-				Ports: []NativePort{{Protocol: "TCP", Port: 8443}},
+				From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "client"}}}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(8443))}},
 			},
 		}, nil),
 		// An overlapping policy proves that ordinary rules combine as a set.
-		nativePolicy("team-a", "web-egress-duplicate", map[string]string{"app": "web"}, []string{"Egress"}, nil, []NativeEgressRule{
+		nativePolicy("team-a", "web-egress-duplicate", map[string]string{"app": "web"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
 			{
-				To:    []NativePeer{{PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"app": "db"}}}},
-				Ports: []NativePort{{Protocol: "TCP", Port: 443}},
+				To:    []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}},
 			},
 		}),
 	}
@@ -86,27 +91,26 @@ func TestCompileNativePoliciesExpandsSelectorsPortsAndAdditiveUnion(t *testing.T
 
 func TestCompileNativePoliciesPreservesDistinctRuleFields(t *testing.T) {
 	peerCIDRs := []string{"0.0.0.0/0", "10.0.0.0/8", "10.0.0.0/24", "10.0.0.0/32", "255.255.255.255/32"}
-	peers := make([]NativePeer, 0, len(peerCIDRs)+1)
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(peerCIDRs)+1)
 	for i := len(peerCIDRs) - 1; i >= 0; i-- {
-		peers = append(peers, NativePeer{IPBlock: &NativeIPBlock{CIDR: peerCIDRs[i]}})
+		peers = append(peers, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: peerCIDRs[i]}})
 	}
 	// This noncanonical prefix duplicates the /24 peer after normalization.
-	peers = append(peers, NativePeer{IPBlock: &NativeIPBlock{CIDR: "10.0.0.17/24"}})
-	ports := []NativePort{
-		{Protocol: "UDP", Port: 1},
-		{Protocol: "TCP", Port: 65535},
-		{Protocol: "TCP", Port: 1},
-		{Protocol: "TCP", Port: 1},
+	peers = append(peers, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.17/24"}})
+	ports := []networkingv1.NetworkPolicyPort{
+		{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt(1))},
+		{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(65535))},
+		{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(1))},
+		{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(1))},
 	}
 	policies := []NativeNetworkPolicy{
 		nativePolicy("default", "both-directions", map[string]string{"app": "web"}, []string{"Ingress", "Egress"},
-			[]NativeIngressRule{{From: peers, Ports: ports}},
-			[]NativeEgressRule{{To: peers, Ports: ports}}),
+			[]networkingv1.NetworkPolicyIngressRule{{From: peers, Ports: ports}},
+			[]networkingv1.NetworkPolicyEgressRule{{To: peers, Ports: ports}}),
 	}
 	overlapping := policies[0]
-	metadata := *overlapping.Metadata
-	metadata.Name = "overlapping"
-	overlapping.Metadata = &metadata
+	overlapping.NetworkPolicy = overlapping.DeepCopy()
+	overlapping.Name = "overlapping"
 	policies = append(policies, overlapping)
 	cgroupIDs := []uint64{1, ^uint64(0)}
 	input := basicResolutionInput(ResolvedPod{
@@ -153,10 +157,10 @@ func TestCompileNativePoliciesCompactsInclusivePortRanges(t *testing.T) {
 		{"maximum block count", 1, 65534, 30},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			peer := NativePeer{IPBlock: &NativeIPBlock{CIDR: "0.0.0.0/0"}}
-			port := NativePort{Protocol: "UDP", Port: tt.start, EndPort: &tt.end}
-			policy := nativePolicy("default", "port-range", nil, []string{"Egress"}, nil, []NativeEgressRule{{
-				To: []NativePeer{peer}, Ports: []NativePort{port, port},
+			peer := networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0"}}
+			port := networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt(tt.start)), EndPort: new(int32(tt.end))}
+			policy := nativePolicy("default", "port-range", nil, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{
+				To: []networkingv1.NetworkPolicyPeer{peer}, Ports: []networkingv1.NetworkPolicyPort{port, port},
 			}})
 			input := basicResolutionInput(ResolvedPod{Namespace: "default", Name: "client", Local: true, CgroupIDs: []uint64{1}})
 			result, err := CompileNativePolicies([]NativeNetworkPolicy{policy}, input)
@@ -197,16 +201,16 @@ func TestCompileNativePoliciesResolvesNamedPortsOnDestinations(t *testing.T) {
 		makePod("in-cidr", "other", "198.51.100.5", 9443), makePod("excluded", "other", "198.51.100.6", 9444),
 		makePod("outside", "other", "203.0.113.5", 9445),
 	)
-	port := NativePort{Protocol: "TCP", PortName: name.Name}
+	port := networkingv1.NetworkPolicyPort{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromString(name.Name))}
 	policy := nativePolicy("default", "per-destination", map[string]string{"role": "client"}, []string{"Ingress", "Egress"},
-		[]NativeIngressRule{{From: []NativePeer{{IPBlock: &NativeIPBlock{CIDR: "203.0.113.0/24"}}}, Ports: []NativePort{port}}},
-		[]NativeEgressRule{
-			{To: []NativePeer{
-				{PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"role": "server"}}},
-				{NamespaceSelector: &NativeLabelSelector{}, PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"role": "server"}}},
-				{IPBlock: &NativeIPBlock{CIDR: "10.0.0.10/32"}},
-			}, Ports: []NativePort{port, {Protocol: "TCP", Port: 80}}},
-			{To: []NativePeer{{IPBlock: &NativeIPBlock{CIDR: "198.51.100.0/24", Except: []string{"198.51.100.6/32"}}}}, Ports: []NativePort{port}},
+		[]networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.0/24"}}}, Ports: []networkingv1.NetworkPolicyPort{port}}},
+		[]networkingv1.NetworkPolicyEgressRule{
+			{To: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "server"}}},
+				{NamespaceSelector: &metav1.LabelSelector{}, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "server"}}},
+				{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.10/32"}},
+			}, Ports: []networkingv1.NetworkPolicyPort{port, {Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(80))}}},
+			{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "198.51.100.0/24", Except: []string{"198.51.100.6/32"}}}}, Ports: []networkingv1.NetworkPolicyPort{port}},
 		},
 	)
 	result, err := CompileNativePolicies([]NativeNetworkPolicy{policy}, input)
@@ -232,13 +236,13 @@ func TestCompileNativePoliciesResolvesNamedPortsOnDestinations(t *testing.T) {
 }
 
 func TestCompileNativePoliciesDeletionRemovesOnlyDeletedContribution(t *testing.T) {
-	dbPolicy := nativePolicy("default", "web-db", map[string]string{"app": "web"}, []string{"Egress"}, nil, []NativeEgressRule{{
-		To:    []NativePeer{{PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"app": "db"}}}},
-		Ports: []NativePort{{Protocol: "TCP", Port: 443}},
+	dbPolicy := nativePolicy("default", "web-db", map[string]string{"app": "web"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{
+		To:    []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}}},
+		Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}},
 	}})
-	dnsPolicy := nativePolicy("default", "web-dns", map[string]string{"app": "web"}, []string{"Egress"}, nil, []NativeEgressRule{{
-		To:    []NativePeer{{IPBlock: &NativeIPBlock{CIDR: "198.51.100.53/32"}}},
-		Ports: []NativePort{{Protocol: "UDP", Port: 53}},
+	dnsPolicy := nativePolicy("default", "web-dns", map[string]string{"app": "web"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{
+		To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "198.51.100.53/32"}}},
+		Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt(53))}},
 	}})
 	input := basicResolutionInput(
 		ResolvedPod{Namespace: "default", Name: "web", Labels: map[string]string{"app": "web"}, PodIPs: []netip.Addr{mustAddr("10.0.0.2")}, CgroupIDs: []uint64{1}, Local: true},
@@ -355,12 +359,12 @@ func TestCompileNativePoliciesAllowsPendingAndUnselectedCgroupResolutionFailure(
 }
 
 func TestCompileNativePoliciesQuarantinesOnlyRejectedLocalSubjects(t *testing.T) {
-	bad := nativePolicy("default", "bad-ingress", map[string]string{"app": "bad"}, []string{"Ingress"}, []NativeIngressRule{
-		{From: []NativePeer{{IPBlock: &NativeIPBlock{CIDR: "198.51.100.0/24"}}}, Ports: []NativePort{{Protocol: "TCP", PortName: "invalid_port"}}},
+	bad := nativePolicy("default", "bad-ingress", map[string]string{"app": "bad"}, []string{"Ingress"}, []networkingv1.NetworkPolicyIngressRule{
+		{From: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "198.51.100.0/24"}}}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromString("invalid_port"))}}},
 	}, nil)
-	bad.Metadata.Generation = 11
-	good := nativePolicy("default", "good-egress", map[string]string{"app": "good"}, []string{"Egress"}, nil, []NativeEgressRule{
-		{To: []NativePeer{{IPBlock: &NativeIPBlock{CIDR: "203.0.113.9/32"}}}, Ports: []NativePort{{Protocol: "TCP", Port: 443}}},
+	bad.Generation = 11
+	good := nativePolicy("default", "good-egress", map[string]string{"app": "good"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
+		{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.9/32"}}}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}}},
 	})
 	input := basicResolutionInput(
 		ResolvedPod{Namespace: "default", Name: "bad", Labels: map[string]string{"app": "bad"}, PodIPs: []netip.Addr{mustAddr("10.0.0.2")}, CgroupIDs: []uint64{1}, Local: true},
@@ -411,13 +415,13 @@ func TestCompileNativePoliciesQuarantinesSelectedIPv6Workload(t *testing.T) {
 }
 
 func TestCompileNativePoliciesUsesNodeAndSelfFactsWithoutServiceSynthesis(t *testing.T) {
-	policy := nativePolicy("default", "service-explicit", map[string]string{"app": "client"}, []string{"Egress"}, nil, []NativeEgressRule{
+	policy := nativePolicy("default", "service-explicit", map[string]string{"app": "client"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
 		{
-			To: []NativePeer{
-				{PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"app": "server"}}},
-				{IPBlock: &NativeIPBlock{CIDR: "10.96.0.10/32"}},
+			To: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "server"}}},
+				{IPBlock: &networkingv1.IPBlock{CIDR: "10.96.0.10/32"}},
 			},
-			Ports: []NativePort{{Protocol: "TCP", Port: 443}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}},
 		},
 	})
 	input := basicResolutionInput(
@@ -447,13 +451,13 @@ func TestCompileNativePoliciesUsesNodeAndSelfFactsWithoutServiceSynthesis(t *tes
 
 func TestCompileNativePoliciesScopesRepeatedEmptyLabelMatches(t *testing.T) {
 	marked := map[string]string{"enabled": ""}
-	peer := NativePeer{PodSelector: &NativeLabelSelector{MatchLabels: marked}}
+	peer := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: marked}}
 	acrossNamespaces := peer
-	acrossNamespaces.NamespaceSelector = &NativeLabelSelector{}
-	p := nativePolicy("app", "marked", marked, []string{"Egress"}, nil, []NativeEgressRule{
-		{To: []NativePeer{peer}, Ports: []NativePort{{Protocol: "TCP", Port: 80}}},
-		{To: []NativePeer{acrossNamespaces}, Ports: []NativePort{{Protocol: "TCP", Port: 81}}},
-		{To: []NativePeer{acrossNamespaces}, Ports: []NativePort{{Protocol: "TCP", Port: 82}}},
+	acrossNamespaces.NamespaceSelector = &metav1.LabelSelector{}
+	p := nativePolicy("app", "marked", marked, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
+		{To: []networkingv1.NetworkPolicyPeer{peer}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(80))}}},
+		{To: []networkingv1.NetworkPolicyPeer{acrossNamespaces}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(81))}}},
+		{To: []networkingv1.NetworkPolicyPeer{acrossNamespaces}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(82))}}},
 	})
 	input := ResolutionInput{
 		NodeIPs:    []netip.Addr{mustAddr("192.0.2.1")},
@@ -485,13 +489,13 @@ func TestCompileNativePoliciesScopesRepeatedEmptyLabelMatches(t *testing.T) {
 
 func TestCompileNativePoliciesIsDeterministicUnderObjectOrdering(t *testing.T) {
 	policies := []NativeNetworkPolicy{
-		nativePolicy("a", "one", map[string]string{"app": "web"}, []string{"Egress"}, nil, []NativeEgressRule{{
-			To:    []NativePeer{{NamespaceSelector: &NativeLabelSelector{MatchExpressions: []NativeLabelSelectorRequirement{{Key: "tenant", Operator: "In", Values: []string{"trusted"}}}}, PodSelector: &NativeLabelSelector{MatchLabels: map[string]string{"app": "db"}}}},
-			Ports: []NativePort{{Protocol: "TCP", Port: 5432}},
+		nativePolicy("a", "one", map[string]string{"app": "web"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{
+			To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "tenant", Operator: "In", Values: []string{"trusted"}}}}, PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(5432))}},
 		}}),
-		nativePolicy("a", "two", map[string]string{"app": "web"}, []string{"Ingress"}, []NativeIngressRule{{
-			From:  []NativePeer{{IPBlock: &NativeIPBlock{CIDR: "198.51.100.0/24", Except: []string{"198.51.100.64/26"}}}},
-			Ports: []NativePort{{Protocol: "UDP", Port: 53}},
+		nativePolicy("a", "two", map[string]string{"app": "web"}, []string{"Ingress"}, []networkingv1.NetworkPolicyIngressRule{{
+			From:  []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "198.51.100.0/24", Except: []string{"198.51.100.64/26"}}}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromInt(53))}},
 		}}, nil),
 	}
 	input := ResolutionInput{
@@ -543,13 +547,13 @@ func TestCompileNativePoliciesRejectsPodWithoutNamespaceFacts(t *testing.T) {
 			if operator == "NotIn" {
 				values = []string{"true"}
 			}
-			policy := nativePolicy("default", "negative-namespace-selector", map[string]string{"app": "client"}, []string{"Egress"}, nil, []NativeEgressRule{{
-				To: []NativePeer{{
-					NamespaceSelector: &NativeLabelSelector{MatchExpressions: []NativeLabelSelectorRequirement{{
-						Key: "trusted", Operator: operator, Values: values,
+			policy := nativePolicy("default", "negative-namespace-selector", map[string]string{"app": "client"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{
+				To: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+						Key: "trusted", Operator: metav1.LabelSelectorOperator(operator), Values: values,
 					}}},
 				}},
-				Ports: []NativePort{{Protocol: "TCP", Port: 443}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}},
 			}})
 			input := ResolutionInput{
 				NodeIPs:    []netip.Addr{mustAddr("192.0.2.10")},
@@ -583,9 +587,9 @@ func TestResolvePeersRejectsMissingNamespaceBeforeNegativeSelectorMatch(t *testi
 				namespaces: map[string]map[string]string{},
 			}
 			policy := nativePolicy("default", "negative-namespace-selector", map[string]string{"app": "client"}, []string{"Egress"}, nil, nil)
-			peers := []NativePeer{{
-				NamespaceSelector: &NativeLabelSelector{MatchExpressions: []NativeLabelSelectorRequirement{{
-					Key: "trusted", Operator: operator, Values: values,
+			peers := []networkingv1.NetworkPolicyPeer{{
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: "trusted", Operator: metav1.LabelSelectorOperator(operator), Values: values,
 				}}},
 			}}
 
@@ -618,12 +622,12 @@ func TestCompileNativePoliciesCapacityErrors(t *testing.T) {
 		for i := 1; i <= 129; i++ {
 			pods = append(pods, ResolvedPod{Namespace: "default", Name: "pod-" + netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}).String(), Labels: map[string]string{"app": "selected"}, CgroupIDs: []uint64{uint64(i)}, Local: true})
 		}
-		peers := make([]NativePeer, 0, 128)
+		peers := make([]networkingv1.NetworkPolicyPeer, 0, 128)
 		for i := 1; i <= 128; i++ {
 			peer := netip.AddrFrom4([4]byte{203, 0, 113, byte(i)})
-			peers = append(peers, NativePeer{IPBlock: &NativeIPBlock{CIDR: peer.String() + "/32"}})
+			peers = append(peers, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: peer.String() + "/32"}})
 		}
-		policy := nativePolicy("default", "many", map[string]string{"app": "selected"}, []string{"Egress"}, nil, []NativeEgressRule{{To: peers, Ports: []NativePort{{Protocol: "TCP", Port: 443}}}})
+		policy := nativePolicy("default", "many", map[string]string{"app": "selected"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{To: peers, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}}}})
 		_, err := CompileNativePolicies([]NativeNetworkPolicy{policy}, basicResolutionInput(pods...))
 		var capacityErr CapacityError
 		if !errors.As(err, &capacityErr) || capacityErr.Resource != "rule" || capacityErr.Observed != MaxPolicyRules+1 {
@@ -708,12 +712,12 @@ func TestValidatePolicySetReportsInvalidEntryFields(t *testing.T) {
 }
 
 func TestCompileNativePoliciesNormalizesWithoutMutatingInput(t *testing.T) {
-	policies := []NativeNetworkPolicy{nativePolicy("default", "egress", nil, []string{"Egress"}, nil, []NativeEgressRule{{
-		To: []NativePeer{
-			{IPBlock: &NativeIPBlock{CIDR: "203.0.113.15/24"}},
-			{IPBlock: &NativeIPBlock{CIDR: "203.0.113.0/24"}},
+	policies := []NativeNetworkPolicy{nativePolicy("default", "egress", nil, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{
+		To: []networkingv1.NetworkPolicyPeer{
+			{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.15/24"}},
+			{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.0/24"}},
 		},
-		Ports: []NativePort{{Protocol: "TCP", Port: 443}},
+		Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}},
 	}})}
 	newInput := func() ResolutionInput {
 		return ResolutionInput{
@@ -834,23 +838,21 @@ func TestCuratedNativeExamplesValidateAndCompile(t *testing.T) {
 	}
 }
 
-func nativePolicy(namespace, name string, subjectLabels map[string]string, policyTypes []string, ingress []NativeIngressRule, egress []NativeEgressRule) NativeNetworkPolicy {
-	var types *[]string
-	if policyTypes != nil {
-		copyOfTypes := append([]string(nil), policyTypes...)
-		types = &copyOfTypes
+func nativePolicy(namespace, name string, subjectLabels map[string]string, policyTypes []string, ingress []networkingv1.NetworkPolicyIngressRule, egress []networkingv1.NetworkPolicyEgressRule) NativeNetworkPolicy {
+	var types []networkingv1.PolicyType
+	for _, v := range policyTypes {
+		types = append(types, networkingv1.PolicyType(v))
 	}
 	return NativeNetworkPolicy{
-		APIVersion: NativeNetworkPolicyAPIVersion,
-		Kind:       NativeNetworkPolicyKind,
-		Metadata:   &NativeObjectMeta{Namespace: namespace, Name: name},
-		Spec: &NativeNetworkPolicySpec{
-			PodSelector: &NativeLabelSelector{MatchLabels: subjectLabels},
-			PolicyTypes: types,
-			Ingress:     ingress,
-			Egress:      egress,
-		},
-	}
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: subjectLabels},
+				PolicyTypes: types,
+				Ingress:     ingress,
+				Egress:      egress,
+			},
+		}}
 }
 
 func basicResolutionInput(pods ...ResolvedPod) ResolutionInput {
