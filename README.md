@@ -36,7 +36,7 @@ Kubernetes API -> agent: watch, resolve, compile -> eBPF policy hooks
 
 ## Prerequisites
 
-- Go `1.26.11` or a compatible newer toolchain with current security patches
+- Go `1.26.12` or a compatible newer toolchain with current security patches
   and `make` for local builds. Normal builds use the embedded eBPF objects.
 - Linux amd64 or arm64 nodes with cgroup v2, bpffs, and containerd using the
   systemd cgroup driver for enforcement.

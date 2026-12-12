@@ -5,7 +5,7 @@ reconciliation, publication and recovery against the Phase 0 baseline.
 
 ## Prerequisites
 
-Go `1.26.11` or a compatible newer toolchain with current security patches is
+Go `1.26.12` or a compatible newer toolchain with current security patches is
 required. Linux is required for privileged eBPF and Kubernetes acceptance
 tests; a non-Linux checkout is suitable for the non-privileged unit tests.
 
