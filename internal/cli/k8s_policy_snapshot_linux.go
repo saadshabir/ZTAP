@@ -18,22 +18,6 @@ import (
 	"github.com/saadshabir/ZTAP/internal/policy"
 )
 
-// BuildResolutionSnapshot converts one caller-owned Kubernetes object snapshot
-// into compiler facts. The caller supplies objects from one informer-cache
-// view; this method does not issue independent API reads that could mix
-// resource versions. Cgroup paths are retained separately for Engine links.
-func (r *k8sSubjectResolver) BuildResolutionSnapshot(nodeName string, node *corev1.Node, namespaces []corev1.Namespace, pods []corev1.Pod) (policy.ResolutionInput, error) {
-	namespaceRefs := make([]*corev1.Namespace, len(namespaces))
-	for i := range namespaces {
-		namespaceRefs[i] = &namespaces[i]
-	}
-	podRefs := make([]*corev1.Pod, len(pods))
-	for i := range pods {
-		podRefs[i] = &pods[i]
-	}
-	return r.buildResolutionSnapshot(nodeName, node, namespaceRefs, podRefs)
-}
-
 // Informer objects are immutable. Read this cache view directly and copy only
 // compiler facts into ResolutionInput; never clone full Kubernetes objects.
 func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *corev1.Node, namespaces []*corev1.Namespace, pods []*corev1.Pod) (policy.ResolutionInput, error) {
