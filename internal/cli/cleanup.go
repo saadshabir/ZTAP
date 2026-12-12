@@ -1,6 +1,9 @@
 package cli
 
-import "github.com/spf13/cobra"
+import (
+	"github.com/saadshabir/ZTAP/internal/node"
+	"github.com/spf13/cobra"
+)
 
 func newCleanupCmd() *cobra.Command {
 	command := &cobra.Command{
@@ -15,7 +18,7 @@ func newCleanupCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return cleanupNativeEnforcement(cmd.Context(), bpffsRoot, runDir)
+			return node.Cleanup(cmd.Context(), bpffsRoot, runDir)
 		},
 	}
 	command.Flags().String("bpffs-root", "/sys/fs/bpf", "Mounted bpffs root containing the enforcement pins")

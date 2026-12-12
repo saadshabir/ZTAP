@@ -21,14 +21,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/saadshabir/ZTAP/internal/flow"
-	"github.com/saadshabir/ZTAP/internal/policy"
-
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
+	"github.com/saadshabir/ZTAP/internal/flow"
+	"github.com/saadshabir/ZTAP/internal/policy"
 	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestLinuxEngineRejectsIncompatibleCgroupProgram(t *testing.T) {
@@ -483,17 +486,16 @@ func TestLinuxEngineNamedDestinationPort(t *testing.T) {
 	allowedListener, blockedListener := listenEngineTestUDP(t), listenEngineTestUDP(t)
 	allowed := uint16(allowedListener.LocalAddr().(*net.UDPAddr).Port)
 	blocked := uint16(blockedListener.LocalAddr().(*net.UDPAddr).Port)
-	ports := []policy.NativePort{{Protocol: "UDP", PortName: "dns"}}
+	ports := []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolUDP), Port: new(intstr.FromString("dns"))}}
 	policies := []policy.NativeNetworkPolicy{{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata:   &policy.NativeObjectMeta{Name: "dns"},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "client"}},
-			Ingress:     []policy.NativeIngressRule{{From: []policy.NativePeer{{IPBlock: &policy.NativeIPBlock{CIDR: "127.0.0.0/8"}}}, Ports: ports}},
-			Egress:      []policy.NativeEgressRule{{To: []policy.NativePeer{{PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "server"}}}}, Ports: ports}},
-		},
-	}}
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "dns"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "client"}},
+				Ingress:     []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "127.0.0.0/8"}}}, Ports: ports}},
+				Egress:      []networkingv1.NetworkPolicyEgressRule{{To: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "server"}}}}, Ports: ports}},
+			},
+		}}}
 	declaredPorts := map[policy.NamedPort]uint16{{Name: "dns", Protocol: policy.ProtocolUDP}: allowed}
 	input := policy.ResolutionInput{
 		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.1")},
@@ -1807,26 +1809,29 @@ func compileEngineTestPolicySetWithProtocol(
 		t.Fatalf("self IP count = %d, want one per cgroup (%d)", len(selfIPs), len(cgroupIDs))
 	}
 
-	native := policy.NativeNetworkPolicy{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata:   &policy.NativeObjectMeta{Name: "engine-test", Namespace: "default"},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "engine-test"}},
-			PolicyTypes: &policyTypes,
-		},
+	var directions []networkingv1.PolicyType
+	for _, v := range policyTypes {
+		directions = append(directions, networkingv1.PolicyType(v))
 	}
+	native := policy.NativeNetworkPolicy{
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "engine-test", Namespace: "default"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "engine-test"}},
+				PolicyTypes: directions,
+			},
+		}}
 	if len(egressPorts) != 0 {
-		rule := policy.NativeEgressRule{To: []policy.NativePeer{{IPBlock: &policy.NativeIPBlock{CIDR: "127.0.0.0/8"}}}}
+		rule := networkingv1.NetworkPolicyEgressRule{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "127.0.0.0/8"}}}}
 		for _, port := range egressPorts {
-			rule.Ports = append(rule.Ports, policy.NativePort{Protocol: protocol, Port: int(port)})
+			rule.Ports = append(rule.Ports, networkingv1.NetworkPolicyPort{Protocol: new(corev1.Protocol(protocol)), Port: new(intstr.FromInt(int(port)))})
 		}
 		native.Spec.Egress = append(native.Spec.Egress, rule)
 	}
 	if len(ingressPorts) != 0 {
-		rule := policy.NativeIngressRule{From: []policy.NativePeer{{IPBlock: &policy.NativeIPBlock{CIDR: "127.0.0.0/8"}}}}
+		rule := networkingv1.NetworkPolicyIngressRule{From: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "127.0.0.0/8"}}}}
 		for _, port := range ingressPorts {
-			rule.Ports = append(rule.Ports, policy.NativePort{Protocol: protocol, Port: int(port)})
+			rule.Ports = append(rule.Ports, networkingv1.NetworkPolicyPort{Protocol: new(corev1.Protocol(protocol)), Port: new(intstr.FromInt(int(port)))})
 		}
 		native.Spec.Ingress = append(native.Spec.Ingress, rule)
 	}

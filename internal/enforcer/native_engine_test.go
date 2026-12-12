@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/saadshabir/ZTAP/internal/policy"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type recordingNativeEngine struct {
@@ -145,19 +147,18 @@ func TestReconcileNativePolicySnapshotRejectsMissingInputs(t *testing.T) {
 }
 
 func nativeDefaultDenyPolicy() policy.NativeNetworkPolicy {
-	policyTypes := []string{"Ingress"}
+	policyTypes := []networkingv1.PolicyType{"Ingress"}
 	return policy.NativeNetworkPolicy{
-		APIVersion: policy.NativeNetworkPolicyAPIVersion,
-		Kind:       policy.NativeNetworkPolicyKind,
-		Metadata: &policy.NativeObjectMeta{
-			Namespace: "default",
-			Name:      "deny-api-ingress",
-		},
-		Spec: &policy.NativeNetworkPolicySpec{
-			PodSelector: &policy.NativeLabelSelector{MatchLabels: map[string]string{"app": "api"}},
-			PolicyTypes: &policyTypes,
-		},
-	}
+		NetworkPolicy: &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "deny-api-ingress",
+			},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}},
+				PolicyTypes: policyTypes,
+			},
+		}}
 }
 
 func TestReconcileNativePolicySnapshotPartialResolutionBySelection(t *testing.T) {

@@ -3,6 +3,8 @@ package policy
 import (
 	"net/netip"
 	"testing"
+
+	networkingv1 "k8s.io/api/networking/v1"
 )
 
 func FuzzExpandNativeIPBlockNeverPanics(f *testing.F) {
@@ -21,7 +23,7 @@ func FuzzExpandNativeIPBlockNeverPanics(f *testing.F) {
 				excepts = append(excepts, value)
 			}
 		}
-		prefixes, err := ExpandNativeIPBlock(NativeIPBlock{CIDR: cidr, Except: excepts})
+		prefixes, err := ExpandNativeIPBlock(networkingv1.IPBlock{CIDR: cidr, Except: excepts})
 		if err != nil {
 			return
 		}

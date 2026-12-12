@@ -10,8 +10,10 @@ import (
 	"sort"
 	"strings"
 
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const (
@@ -81,6 +83,7 @@ const (
 	CgroupResolutionFailureNone CgroupResolutionFailure = iota
 	CgroupResolutionFailureNotFound
 	CgroupResolutionFailureUnsupportedRuntime
+	CgroupResolutionFailureInvalidIdentity
 )
 
 // ResolvedPod contains point-in-time pod facts for policy and flow attribution. Pods
@@ -143,8 +146,10 @@ func (e CapacityError) Error() string {
 
 // ResolutionError reports malformed or ambiguous immutable input.
 type ResolutionError struct {
-	Field   string
-	Message string
+	// Transient means a running container scope may appear without an API change.
+	Transient bool
+	Field     string
+	Message   string
 }
 
 func (e ResolutionError) Error() string {
@@ -195,7 +200,7 @@ func indexPods(pods []ResolvedPod, namespace string) *podIndex {
 	return idx
 }
 
-func (s *compileState) podCandidates(namespace string, selector *NativeLabelSelector) []*ResolvedPod {
+func (s *compileState) podCandidates(namespace string, selector *metav1.LabelSelector) []*ResolvedPod {
 	if s.podIndexes == nil {
 		s.podIndexes = make(map[string]*podIndex)
 	}
@@ -355,7 +360,7 @@ func normalizeResolutionInput(input ResolutionInput) (ResolutionInput, map[strin
 		}
 		pod.PodIPs = sortUniqueAddrs(pod.PodIPs)
 		pod.CgroupIDs = uniqueSortedUint64(pod.CgroupIDs)
-		if pod.CgroupResolutionFailure > CgroupResolutionFailureUnsupportedRuntime {
+		if pod.CgroupResolutionFailure > CgroupResolutionFailureInvalidIdentity {
 			return ResolutionInput{}, nil, ResolutionError{
 				Field:   fmt.Sprintf("pods[%q].cgroupResolutionFailure", key),
 				Message: "has an unknown value",
@@ -423,16 +428,16 @@ func (s *compileState) compilePolicy(policy *NativeNetworkPolicy) error {
 }
 
 func (s *compileState) selectedLocalPods(policy *NativeNetworkPolicy) ([]*ResolvedPod, error) {
-	if policy == nil || policy.Spec == nil || policy.Spec.PodSelector == nil {
+	if policy == nil || policy.NetworkPolicy == nil {
 		return nil, errors.New("subject selector is unavailable")
 	}
-	selector, err := selectorForNative(policy.Spec.PodSelector)
+	selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.PodSelector)
 	if err != nil {
 		return nil, err
 	}
 	namespace := nativePolicyNamespace(policy)
 	selected := make([]*ResolvedPod, 0)
-	for _, pod := range s.podCandidates(namespace, policy.Spec.PodSelector) {
+	for _, pod := range s.podCandidates(namespace, &policy.Spec.PodSelector) {
 		if !pod.Local {
 			continue
 		}
@@ -457,8 +462,10 @@ func (s *compileState) addSelectedSubjects(pods []*ResolvedPod, isolated, quaran
 	for _, pod := range pods {
 		switch pod.CgroupResolutionFailure {
 		case CgroupResolutionFailureNone:
+		case CgroupResolutionFailureInvalidIdentity:
+			return ResolutionError{Field: fmt.Sprintf("pods[%q].cgroupIDs", podKey(*pod)), Message: "contains an invalid workload identity or inaccessible cgroup path"}
 		case CgroupResolutionFailureNotFound:
-			return ResolutionError{
+			return ResolutionError{Transient: true,
 				Field:   fmt.Sprintf("pods[%q].cgroupIDs", podKey(*pod)),
 				Message: "contains a running container whose cgroup could not be resolved",
 			}
@@ -496,11 +503,11 @@ func (s *compileState) addSelectedSubjects(pods []*ResolvedPod, isolated, quaran
 	return nil
 }
 
-func (s *compileState) addRules(policy *NativeNetworkPolicy, subjects []*ResolvedPod, direction Direction, peers []NativePeer, ports []NativePort) error {
+func (s *compileState) addRules(policy *NativeNetworkPolicy, subjects []*ResolvedPod, direction Direction, peers []networkingv1.NetworkPolicyPeer, ports []networkingv1.NetworkPolicyPort) error {
 	if len(subjects) == 0 {
 		return nil
 	}
-	namedEgress := direction == DirectionEgress && slices.ContainsFunc(ports, func(port NativePort) bool { return port.PortName != "" })
+	namedEgress := direction == DirectionEgress && slices.ContainsFunc(ports, func(port networkingv1.NetworkPolicyPort) bool { return port.Port.Type == intstr.String })
 	resolved, err := s.resolvePeers(policy, peers, namedEgress)
 	if err != nil {
 		return err
@@ -512,21 +519,21 @@ func (s *compileState) addRules(policy *NativeNetworkPolicy, subjects []*Resolve
 	// interval takes at most 30 blocks, even when it spans almost every port.
 	for _, port := range ports {
 		protocol := ProtocolTCP
-		if port.Protocol == "UDP" {
+		if portProtocol(port) == "UDP" {
 			protocol = ProtocolUDP
 		}
-		if port.PortName != "" {
-			name := NamedPort{Name: port.PortName, Protocol: protocol}
+		if port.Port.Type == intstr.String {
+			name := NamedPort{Name: port.Port.StrVal, Protocol: protocol}
 			if err := s.addNamedPort(subjects, resolved, direction, name); err != nil {
 				return err
 			}
 			continue
 		}
-		end := port.Port
+		end := int(port.Port.IntVal)
 		if port.EndPort != nil {
-			end = *port.EndPort
+			end = int(*port.EndPort)
 		}
-		for start := port.Port; start <= end; {
+		for start := int(port.Port.IntVal); start <= end; {
 			// ValidateNativePolicy has already bounded both endpoints to 1..65535.
 			base := uint16(start) // #nosec G115 -- start is within the validated range.
 			wildcardBits := min(bits.TrailingZeros16(base), bits.Len(uint(end-start+1))-1)
@@ -612,7 +619,7 @@ type resolvedRulePeers struct {
 	namedDestinations []namedDestination
 }
 
-func (s *compileState) resolvePeers(policy *NativeNetworkPolicy, peers []NativePeer, namedEgress bool) (resolvedRulePeers, error) {
+func (s *compileState) resolvePeers(policy *NativeNetworkPolicy, peers []networkingv1.NetworkPolicyPeer, namedEgress bool) (resolvedRulePeers, error) {
 	var resolved resolvedRulePeers
 	cidrs := make(map[netip.Prefix]struct{})
 	for _, peer := range peers {
@@ -634,13 +641,13 @@ func (s *compileState) resolvePeers(policy *NativeNetworkPolicy, peers []NativeP
 		var namespaceSelector labels.Selector
 		var err error
 		if peer.PodSelector != nil {
-			podSelector, err = selectorForNative(peer.PodSelector)
+			podSelector, err = metav1.LabelSelectorAsSelector(peer.PodSelector)
 			if err != nil {
 				return resolvedRulePeers{}, err
 			}
 		}
 		if peer.NamespaceSelector != nil {
-			namespaceSelector, err = selectorForNative(peer.NamespaceSelector)
+			namespaceSelector, err = metav1.LabelSelectorAsSelector(peer.NamespaceSelector)
 			if err != nil {
 				return resolvedRulePeers{}, err
 			}
@@ -705,8 +712,8 @@ func (s *compileState) appendNamedCIDRDestinations(destinations []namedDestinati
 
 func (s *compileState) addRejected(policy *NativeNetworkPolicy, err error) {
 	diagnostic := RejectedPolicy{Document: 1, Namespace: nativePolicyNamespace(policy), Name: nativePolicyName(policy), Message: err.Error()}
-	if policy != nil && policy.Metadata != nil {
-		diagnostic.Generation = policy.Metadata.Generation
+	if policy != nil && policy.NetworkPolicy != nil {
+		diagnostic.Generation = policy.Generation
 	}
 	var validationErr NativeValidationError
 	if errors.As(err, &validationErr) {
@@ -843,21 +850,8 @@ func ValidatePolicySet(set PolicySet) error {
 	return nil
 }
 
-func selectorForNative(selector *NativeLabelSelector) (labels.Selector, error) {
-	if selector == nil {
-		return nil, errors.New("selector must be provided")
-	}
-	converted := &metav1.LabelSelector{MatchLabels: selector.MatchLabels}
-	for _, expression := range selector.MatchExpressions {
-		converted.MatchExpressions = append(converted.MatchExpressions, metav1.LabelSelectorRequirement{
-			Key: expression.Key, Operator: metav1.LabelSelectorOperator(expression.Operator), Values: expression.Values,
-		})
-	}
-	return metav1.LabelSelectorAsSelector(converted)
-}
-
 func nativePolicyDirections(policy *NativeNetworkPolicy) Direction {
-	if policy == nil || policy.Spec == nil {
+	if policy == nil || policy.NetworkPolicy == nil {
 		return allDirections
 	}
 	if policy.Spec.PolicyTypes == nil {
@@ -868,7 +862,7 @@ func nativePolicyDirections(policy *NativeNetworkPolicy) Direction {
 		return directions
 	}
 	var directions Direction
-	for _, policyType := range *policy.Spec.PolicyTypes {
+	for _, policyType := range policy.Spec.PolicyTypes {
 		switch policyType {
 		case "Ingress":
 			directions |= DirectionIngress
@@ -889,15 +883,15 @@ func nativePolicyDirections(policy *NativeNetworkPolicy) Direction {
 }
 
 func nativePolicyNamespace(policy *NativeNetworkPolicy) string {
-	if policy != nil && policy.Metadata != nil && policy.Metadata.Namespace != "" {
-		return policy.Metadata.Namespace
+	if policy != nil && policy.NetworkPolicy != nil && policy.Namespace != "" {
+		return policy.Namespace
 	}
 	return "default"
 }
 
 func nativePolicyName(policy *NativeNetworkPolicy) string {
-	if policy != nil && policy.Metadata != nil {
-		return policy.Metadata.Name
+	if policy != nil && policy.NetworkPolicy != nil {
+		return policy.Name
 	}
 	return ""
 }

@@ -2,12 +2,14 @@ package policy
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 
-	"net/netip"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const validNativePolicyYAML = `apiVersion: networking.k8s.io/v1
@@ -53,13 +55,13 @@ func TestLoadNativePoliciesFromBytes(t *testing.T) {
 		t.Fatalf("got %d policies, want 1", len(policies))
 	}
 	got := policies[0]
-	if got.Metadata == nil || got.Metadata.Namespace != "team-a" || got.Metadata.Name != "web-access" {
-		t.Fatalf("metadata = %#v, want team-a/web-access", got.Metadata)
+	if got.Namespace != "team-a" || got.Name != "web-access" {
+		t.Fatalf("metadata = %#v, want team-a/web-access", got.ObjectMeta)
 	}
-	if got.Spec == nil || len(got.Spec.Ingress) != 1 || len(got.Spec.Egress) != 1 {
+	if len(got.Spec.Ingress) != 1 || len(got.Spec.Egress) != 1 {
 		t.Fatalf("spec = %#v, want one ingress and one egress rule", got.Spec)
 	}
-	if got.Spec.Egress[0].Ports[0].Protocol != "UDP" || got.Spec.Egress[0].Ports[0].Port != 53 {
+	if *got.Spec.Egress[0].Ports[0].Protocol != "UDP" || got.Spec.Egress[0].Ports[0].Port.IntVal != 53 {
 		t.Fatalf("egress port = %#v, want UDP/53", got.Spec.Egress[0].Ports[0])
 	}
 	if directions := nativePolicyDirections(&got); directions != allDirections {
@@ -74,7 +76,7 @@ func TestLoadNativePoliciesFromBytesPreservesPortRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := policies[0].Spec.Ingress[0].Ports[0]
-	if port.Protocol != "TCP" || port.Port != 443 || port.EndPort == nil || *port.EndPort != 65535 {
+	if portProtocol(port) != "TCP" || port.Port.IntVal != 443 || port.EndPort == nil || *port.EndPort != 65535 {
 		t.Fatalf("ingress port = %+v, want TCP 443–65535", port)
 	}
 }
@@ -86,7 +88,7 @@ func TestLoadNativePoliciesFromBytesAcceptsNamedPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := policies[0].Spec.Ingress[0].Ports[0]
-	if port.Protocol != "TCP" || port.PortName != "https" || port.Port != 0 || port.EndPort != nil {
+	if portProtocol(port) != "TCP" || port.Port.StrVal != "https" || port.Port.Type != intstr.String || port.EndPort != nil {
 		t.Fatalf("ingress port = %+v, want TCP/https", port)
 	}
 }
@@ -205,7 +207,7 @@ spec:
 	if err != nil {
 		t.Fatalf("LoadNativePoliciesFromBytes failed for exported metadata: %v", err)
 	}
-	if got := policies[0].Metadata.Name; got != "exported" {
+	if got := policies[0].Name; got != "exported" {
 		t.Fatalf("metadata name = %q, want exported", got)
 	}
 }
@@ -254,6 +256,69 @@ items:
 	}
 	if validationErr.Namespace != "team-a" || validationErr.Name != "listed" {
 		t.Fatalf("identity = %s/%s, want team-a/listed", validationErr.Namespace, validationErr.Name)
+	}
+}
+
+func TestNativePolicyRequiresStringFieldNames(t *testing.T) {
+	const policy = `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sample}
+spec: {podSelector: {}}
+`
+	for _, tc := range []struct {
+		name, input, field string
+	}{
+		{"binary spec", strings.Replace(policy, "spec:", "!!binary spec:", 1), ""},
+		{"tagged selector", strings.Replace(policy, "podSelector:", "!custom podSelector:", 1), "spec"},
+		{"list item", `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicyList
+items:
+- metadata: {name: sample}
+  !!binary spec: {podSelector: {}}
+`, "items[0]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadNativePoliciesFromBytes([]byte(tc.input))
+			var invalid NativeValidationError
+			if !errors.As(err, &invalid) || invalid.Message != "field names must be strings" ||
+				invalid.Field != tc.field || invalid.Name != "sample" || invalid.ExitCode() != 1 {
+				t.Fatalf("unexpected diagnostic: %v", err)
+			}
+		})
+	}
+	if _, err := LoadNativePoliciesFromBytes([]byte(strings.Replace(policy, "spec:", "!!str spec:", 1))); err != nil {
+		t.Fatalf("explicit string key rejected: %v", err)
+	}
+}
+
+func TestNativePolicyPreservesYAMLScalarTypes(t *testing.T) {
+	const input = `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sample
+  labels: {release: "001"}
+  annotations: {enabled: "true"}
+spec:
+  podSelector: {matchLabels: {release: "001"}}
+  policyTypes: null
+  ingress:
+  - from: [{podSelector: {}}]
+    ports: [{port: 0x50, protocol: null, endPort: null}, {port: "https"}]
+`
+	policies, err := LoadNativePoliciesFromBytes([]byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := policies[0]
+	if got.Labels["release"] != "001" || got.Annotations["enabled"] != "true" ||
+		got.Spec.PodSelector.MatchLabels["release"] != "001" || got.Spec.PolicyTypes != nil {
+		t.Fatalf("unexpected metadata or selector: %+v", got.NetworkPolicy)
+	}
+	ports := got.Spec.Ingress[0].Ports
+	if len(ports) != 2 || ports[0].Protocol != nil || ports[0].EndPort != nil ||
+		ports[0].Port == nil || *ports[0].Port != intstr.FromInt(80) ||
+		ports[1].Port == nil || *ports[1].Port != intstr.FromString("https") {
+		t.Fatalf("unexpected ports: %+v", ports)
 	}
 }
 
@@ -594,13 +659,13 @@ spec:
 
 func TestExpandNativeIPBlock(t *testing.T) {
 	for _, test := range []struct {
-		block NativeIPBlock
+		block networkingv1.IPBlock
 		want  string
 	}{
-		{NativeIPBlock{CIDR: "10.0.0.0/30", Except: []string{"10.0.0.0/31"}}, "10.0.0.2/31"},
-		{NativeIPBlock{CIDR: "10.0.0.17/24"}, "10.0.0.0/24"},
-		{NativeIPBlock{CIDR: "203.0.113.9/0", Except: []string{}}, "0.0.0.0/0"},
-		{NativeIPBlock{CIDR: "255.255.255.255/32"}, "255.255.255.255/32"},
+		{networkingv1.IPBlock{CIDR: "10.0.0.0/30", Except: []string{"10.0.0.0/31"}}, "10.0.0.2/31"},
+		{networkingv1.IPBlock{CIDR: "10.0.0.17/24"}, "10.0.0.0/24"},
+		{networkingv1.IPBlock{CIDR: "203.0.113.9/0", Except: []string{}}, "0.0.0.0/0"},
+		{networkingv1.IPBlock{CIDR: "255.255.255.255/32"}, "255.255.255.255/32"},
 	} {
 		t.Run(test.block.CIDR, func(t *testing.T) {
 			prefixes, err := ExpandNativeIPBlock(test.block)
@@ -616,14 +681,14 @@ func TestExpandNativeIPBlock(t *testing.T) {
 }
 
 func TestExpandNativeIPBlockIsIndependentOfExceptionOrder(t *testing.T) {
-	left, err := ExpandNativeIPBlock(NativeIPBlock{
+	left, err := ExpandNativeIPBlock(networkingv1.IPBlock{
 		CIDR:   "10.0.0.0/24",
 		Except: []string{"10.0.0.0/26", "10.0.0.64/26"},
 	})
 	if err != nil {
 		t.Fatalf("first expansion failed: %v", err)
 	}
-	right, err := ExpandNativeIPBlock(NativeIPBlock{
+	right, err := ExpandNativeIPBlock(networkingv1.IPBlock{
 		CIDR:   "10.0.0.0/24",
 		Except: []string{"10.0.0.64/26", "10.0.0.0/26"},
 	})
@@ -650,11 +715,11 @@ func TestExpandNativeIPBlockCapUsesFinalCanonicalResult(t *testing.T) {
 
 	narrowFirst := append(append([]string(nil), narrow...), "10.0.0.0/9")
 	broadFirst := append([]string{"10.0.0.0/9"}, narrow...)
-	left, err := ExpandNativeIPBlock(NativeIPBlock{CIDR: "10.0.0.0/8", Except: narrowFirst})
+	left, err := ExpandNativeIPBlock(networkingv1.IPBlock{CIDR: "10.0.0.0/8", Except: narrowFirst})
 	if err != nil {
 		t.Fatalf("narrow-first expansion failed: %v", err)
 	}
-	right, err := ExpandNativeIPBlock(NativeIPBlock{CIDR: "10.0.0.0/8", Except: broadFirst})
+	right, err := ExpandNativeIPBlock(networkingv1.IPBlock{CIDR: "10.0.0.0/8", Except: broadFirst})
 	if err != nil {
 		t.Fatalf("broad-first expansion failed: %v", err)
 	}
@@ -671,7 +736,7 @@ func TestExpandNativeIPBlockRejectsLargeExpansion(t *testing.T) {
 		address := netip.AddrFrom4([4]byte{10, 0, byte(value >> 8), byte(value)})
 		excepts = append(excepts, address.String()+"/32")
 	}
-	_, err := ExpandNativeIPBlock(NativeIPBlock{CIDR: "10.0.0.0/8", Except: excepts})
+	_, err := ExpandNativeIPBlock(networkingv1.IPBlock{CIDR: "10.0.0.0/8", Except: excepts})
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("error = %v, want expansion-cap error", err)
 	}

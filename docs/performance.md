@@ -185,9 +185,11 @@ baseline=$(mktemp -d)
 git archive 949f325f891051bf1f2a2c0b382cdf697d27012a | tar -x -C "$baseline"
 (cd "$baseline" && git apply "$candidate/docs/evidence/performance-2026-12-01/baseline-benchmarks.patch")
 for tree in "$baseline" "$candidate"; do
+  agent=./internal/agent
+  [ -d "$tree/internal/agent" ] || agent=./internal/cli
   (cd "$tree" && GOMAXPROCS=2 taskset -c 0,1 go test -p=1 -run '^$' -benchmem -benchtime=350ms -count=5 \
     -bench '^Benchmark(NativeInformerStartup|LoadExample|CompileReferenceFixture|EncodeReference|NativeSnapshotReconciliation)$' \
-    ./internal/policy ./internal/enforcer ./internal/cli)
+    ./internal/policy ./internal/enforcer "$agent")
 done
 ```
 
@@ -243,7 +245,7 @@ It measures cache reads, filesystem identity checks and compilation with a
 no-op engine; it excludes kernel map writes, watch delivery and debounce.
 
 ```sh
-GOMAXPROCS=2 go test ./internal/cli -run '^$' \
+GOMAXPROCS=2 go test ./internal/agent -run '^$' \
   -bench '^BenchmarkNativeSnapshotReconciliation$' -benchmem -count=5
 ```
 
@@ -316,7 +318,7 @@ both slots. Each timed call alternates one rule port and reuses the subject
 links. It includes map updates, publication and synchronous retirement work.
 It excludes initial attachment, compilation and the identical-snapshot path.
 
-The [agent tests](../internal/cli/native_agent_performance_test.go) use the
+The [agent tests](../internal/agent/agent_performance_test.go) use the
 activation and event boundaries described above. Pod-start timing runs from
 fake Pod creation with a pre-existing cgroup to observed classification
 and active metrics. Reconciliation alone uses the agent's first duration
@@ -414,7 +416,7 @@ For changes to the producer or verifier contract, review
 [`tools/phase5verify`](../tools/phase5verify),
 [`tools/phase5probe`](../tools/phase5probe), and the integration-tagged
 performance tests in [`internal/enforcer`](../internal/enforcer) and
-[`internal/cli`](../internal/cli). Preserve field names and scope literals
+[`internal/agent`](../internal/agent). Preserve field names and scope literals
 unless the producer and verifier are updated together.
 
 ## CI acceptance

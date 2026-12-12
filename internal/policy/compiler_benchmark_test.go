@@ -5,6 +5,10 @@ import (
 	"net/netip"
 	"strconv"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const (
@@ -95,9 +99,9 @@ func BenchmarkCompileNamespaceSelector(b *testing.B) {
 func referenceCompileFixture() ([]NativeNetworkPolicy, ResolutionInput) {
 	policies := make([]NativeNetworkPolicy, 0, referenceFixturePolicies)
 	for bucket := 0; bucket < referenceFixturePolicies; bucket++ {
-		peers := make([]NativePeer, 0, 10)
+		peers := make([]networkingv1.NetworkPolicyPeer, 0, 10)
 		for peer := 0; peer < 10; peer++ {
-			peers = append(peers, NativePeer{IPBlock: &NativeIPBlock{
+			peers = append(peers, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{
 				CIDR: fmt.Sprintf("203.0.113.%d/32", bucket*10+peer+1),
 			}})
 		}
@@ -107,9 +111,9 @@ func referenceCompileFixture() ([]NativeNetworkPolicy, ResolutionInput) {
 			map[string]string{"reference-bucket": fmt.Sprintf("%02d", bucket)},
 			[]string{"Egress"},
 			nil,
-			[]NativeEgressRule{{
+			[]networkingv1.NetworkPolicyEgressRule{{
 				To:    peers,
-				Ports: []NativePort{{Protocol: "TCP", Port: 10000 + bucket}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(10000 + bucket))}},
 			}},
 		))
 	}

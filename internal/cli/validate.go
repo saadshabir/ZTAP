@@ -61,12 +61,9 @@ func newValidateCmd() *cobra.Command {
 			}
 			for _, item := range policies {
 				namespace := "default"
-				name := ""
-				if item.Metadata != nil {
-					name = item.Metadata.Name
-					if item.Metadata.Namespace != "" {
-						namespace = item.Metadata.Namespace
-					}
+				name := item.Name
+				if item.Namespace != "" {
+					namespace = item.Namespace
 				}
 				if _, err := fmt.Fprintf(out, "- %s/%s\n", namespace, name); err != nil {
 					return fmt.Errorf("write validation result: %w", err)

@@ -1,6 +1,9 @@
 package cli
 
-import "github.com/spf13/cobra"
+import (
+	"github.com/saadshabir/ZTAP/internal/node"
+	"github.com/spf13/cobra"
+)
 
 func newNodePreflightCmd() *cobra.Command {
 	var cgroupRoot, bpffsRoot string
@@ -9,9 +12,7 @@ func newNodePreflightCmd() *cobra.Command {
 		Short: "Probe Linux kernel, cgroup layout, and eBPF permissions on this node",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			r := preflightReport{out: cmd.OutOrStdout()}
-			checkNodePreflight(&r, cgroupRoot, bpffsRoot)
-			return r.result()
+			return node.Preflight(cmd.OutOrStdout(), cgroupRoot, bpffsRoot)
 		},
 	}
 	cmd.Flags().StringVar(&cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "Mounted host cgroup v2 root")
