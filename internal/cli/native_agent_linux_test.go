@@ -232,13 +232,17 @@ func TestDrainNativeAgentDirtyClearsCacheSyncSignals(t *testing.T) {
 	drainNativeAgentDirty(nil)
 }
 
+func committedResult(compiled policy.CompileResult) enforcer.ReconcileResult {
+	return enforcer.ReconcileResult{CompileResult: compiled, Apply: enforcer.ApplyResult{Disposition: enforcer.Committed, Epoch: 1, StateKnown: true}}
+}
+
 func TestNativeAgentReconciliationDrainsInitialDirtySignal(t *testing.T) {
 	dirty := make(chan struct{}, 1)
 	dirty <- struct{}{}
 	entered := make(chan struct{}, 2)
-	reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+	reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 		entered <- struct{}{}
-		return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+		return committedResult(policy.CompileResult{}), 0, nativeSnapshotTelemetry{}, nil
 	}
 	status := &nativeAgentHTTP{reason: "starting"}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -271,9 +275,9 @@ func TestNativeAgentReconciliationDrainsInitialDirtySignal(t *testing.T) {
 func TestNativeAgentReconciliationDoesNotPublishReadinessAfterCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	status := &nativeAgentHTTP{reason: "starting"}
-	reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+	reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 		cancel()
-		return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+		return committedResult(policy.CompileResult{}), 0, nativeSnapshotTelemetry{}, nil
 	}
 	if err := runNativeAgentReconciliation(ctx, make(chan struct{}), nil, status, NativeAgentOptions{}, reconcile); err != nil {
 		t.Fatalf("reconciliation returned error after cancellation: %v", err)
@@ -286,20 +290,52 @@ func TestNativeAgentReconciliationDoesNotPublishReadinessAfterCancellation(t *te
 	}
 }
 
+func TestNativeAgentCancellationWhilePublishingReadiness(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	status := &nativeAgentHTTP{reason: "starting"}
+	// Hold the second lock until the publisher owns the first. Cancellation
+	// then happens after reconcileOnce has checked the returned snapshot.
+	status.stateMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- runNativeAgentReconciliation(ctx, make(chan struct{}), nil, status, NativeAgentOptions{}, func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
+			return committedResult(policy.CompileResult{}), 0, nativeSnapshotTelemetry{}, nil
+		})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for status.engineMetricsMu.TryLock() {
+		status.engineMetricsMu.Unlock()
+		if time.Now().After(deadline) {
+			status.stateMu.Unlock()
+			t.Fatal("reconciliation did not reach status publication")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	status.stateMu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if status.ready || status.enforcing || status.reason != "starting" {
+		t.Fatalf("published after cancellation: ready=%t enforcing=%t reason=%q", status.ready, status.enforcing, status.reason)
+	}
+}
+
 func TestNativeAgentRetriesSuccessfulApplyUntilContainersResolve(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var attempts atomic.Int32
-		reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+		reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 			telemetry := nativeSnapshotTelemetry{valid: true}
 			switch attempts.Add(1) {
 			case 1, 2, 4:
 				telemetry.unresolvedRunningContainers = 1
 			case 3:
-				return policy.CompileResult{}, 0, telemetry, errors.New("transient apply failure")
+				return enforcer.ReconcileResult{}, 0, telemetry, errors.New("transient apply failure")
 			}
-			return policy.CompileResult{}, 0, telemetry, nil
+			return committedResult(policy.CompileResult{}), 0, telemetry, nil
 		}
 		go func() {
 			if err := runNativeAgentReconciliation(ctx, make(chan struct{}), nil, &nativeAgentHTTP{}, NativeAgentOptions{}, reconcile); err != nil {
@@ -393,15 +429,15 @@ func TestNativeAgentReconciliationLoopClearsQuarantineAfterCorrection(t *testing
 	entered := make(chan int, len(steps))
 	release := make(chan struct{})
 	step := 0
-	reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+	reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 		if step >= len(steps) {
-			return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, errors.New("unexpected reconciliation")
+			return enforcer.ReconcileResult{}, 0, nativeSnapshotTelemetry{}, errors.New("unexpected reconciliation")
 		}
 		current := step
 		step++
 		entered <- current
 		<-release
-		return steps[current], len(steps[current].Rejected) + 1, nativeSnapshotTelemetry{}, nil
+		return committedResult(steps[current]), len(steps[current].Rejected) + 1, nativeSnapshotTelemetry{}, nil
 	}
 
 	status := &nativeAgentHTTP{reason: "starting"}
@@ -469,12 +505,12 @@ type lastKnownGoodTestEngine struct {
 	fail    error
 }
 
-func (e *lastKnownGoodTestEngine) Apply(_ context.Context, candidate enforcer.Candidate) error {
+func (e *lastKnownGoodTestEngine) Apply(_ context.Context, candidate enforcer.Candidate) (enforcer.ApplyResult, error) {
 	if e.fail != nil {
-		return e.fail
+		return enforcer.ApplyResult{}, e.fail
 	}
 	e.applied = candidate.Policy
-	return nil
+	return enforcer.ApplyResult{Disposition: enforcer.Committed, Epoch: 1, StateKnown: true}, nil
 }
 
 func (*lastKnownGoodTestEngine) Close() error { return nil }
@@ -514,7 +550,7 @@ func TestNativeAgentReconciliationRetainsLastKnownGoodAfterApplyFailure(t *testi
 	entered := make(chan int, 3)
 	release := make(chan struct{})
 	step := 0
-	reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+	reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 		current := step
 		step++
 		policies := []policy.NativeNetworkPolicy{nativePolicy}
@@ -608,14 +644,14 @@ func TestNativeAgentReconciliationRetriesTransientFailureWithoutDirtyEvent(t *te
 	applyErr := errors.New("transient kernel apply failure")
 	calls := make(chan int, 3)
 	step := 0
-	reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+	reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 		current := step
 		step++
 		calls <- current
 		if current == 1 {
-			return policy.CompileResult{}, 1, nativeSnapshotTelemetry{}, applyErr
+			return enforcer.ReconcileResult{}, 1, nativeSnapshotTelemetry{}, applyErr
 		}
-		return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+		return committedResult(policy.CompileResult{}), 0, nativeSnapshotTelemetry{}, nil
 	}
 
 	status := &nativeAgentHTTP{reason: "starting"}
@@ -685,18 +721,18 @@ func TestNativeAgentRetriesInitialUncertainIdentity(t *testing.T) {
 	done := make(chan error, 1)
 	calls := 0
 	go func() {
-		done <- runNativeAgentReconciliation(ctx, make(chan struct{}, 1), nil, status, NativeAgentOptions{NodeName: "node-a"}, func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+		done <- runNativeAgentReconciliation(ctx, make(chan struct{}, 1), nil, status, NativeAgentOptions{NodeName: "node-a"}, func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 			calls++
 			if calls == 1 {
 				close(first)
-				return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, enforcer.ErrIdentityUncertain
+				return enforcer.ReconcileResult{}, 0, nativeSnapshotTelemetry{}, enforcer.ErrIdentityUncertain
 			}
 			close(retried)
 			select {
 			case <-release:
 			case <-ctx.Done():
 			}
-			return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+			return committedResult(policy.CompileResult{}), 0, nativeSnapshotTelemetry{}, nil
 		})
 	}()
 	select {
@@ -743,9 +779,12 @@ func TestNativeAgentRetriesInitialUncertainIdentity(t *testing.T) {
 }
 
 func TestNativeDryRunEngineHonorsCancellation(t *testing.T) {
+	if got, err := (nativeDryRunEngine{}).Apply(t.Context(), enforcer.Candidate{}); err != nil || got != (enforcer.ApplyResult{}) {
+		t.Fatalf("dry run = %+v, %v, want unknown installed state", got, err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := (nativeDryRunEngine{}).Apply(ctx, enforcer.Candidate{}); err == nil {
+	if _, err := (nativeDryRunEngine{}).Apply(ctx, enforcer.Candidate{}); err == nil {
 		t.Fatal("dry-run Apply succeeded with canceled context")
 	}
 	if err := (nativeDryRunEngine{}).Close(); err != nil {
@@ -785,7 +824,7 @@ func TestNativeAgentHTTPHealthAndReadinessLifecycle(t *testing.T) {
 		t.Fatalf("starting readiness status = %d, want 503", ready.Code)
 	}
 
-	status.markApplied(policy.CompileResult{}, true)
+	status.recordReconciliation(t.Context(), 0, enforcer.ReconcileResult{}, nil, 0, true)
 	ready = request("/readyz")
 	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "dry_run") {
 		t.Fatalf("dry-run readiness = %d %s, want 503/dry_run", ready.Code, ready.Body.String())
@@ -797,25 +836,25 @@ func TestNativeAgentHTTPHealthAndReadinessLifecycle(t *testing.T) {
 		t.Fatal("dry-run marked the native agent as enforcing")
 	}
 
-	status.markApplied(policy.CompileResult{PolicySet: policy.PolicySet{Subjects: []policy.Subject{{Quarantined: policy.DirectionIngress}}}}, false)
+	status.recordReconciliation(t.Context(), 1, committedResult(policy.CompileResult{PolicySet: policy.PolicySet{Subjects: []policy.Subject{{Quarantined: policy.DirectionIngress}}}}), nil, 0, false)
 	ready = request("/readyz")
 	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "quarantined") {
 		t.Fatalf("quarantined readiness = %d %s, want 503/quarantined", ready.Code, ready.Body.String())
 	}
 
-	status.markApplied(policy.CompileResult{}, false)
+	status.recordReconciliation(t.Context(), 0, committedResult(policy.CompileResult{}), nil, 0, false)
 	ready = request("/readyz")
 	if ready.Code != http.StatusOK || !strings.Contains(ready.Body.String(), `"status":"ready"`) {
 		t.Fatalf("healthy readiness = %d %s, want 200/ready", ready.Code, ready.Body.String())
 	}
 
-	status.markApplyFailure()
+	status.recordReconciliation(t.Context(), 0, enforcer.ReconcileResult{}, errors.New("apply failed"), 0, false)
 	ready = request("/readyz")
 	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "apply_error") {
 		t.Fatalf("failed readiness = %d %s, want 503/apply_error", ready.Code, ready.Body.String())
 	}
 
-	status.markApplied(policy.CompileResult{}, false)
+	status.recordReconciliation(t.Context(), 0, committedResult(policy.CompileResult{}), nil, 0, false)
 	status.markStopping()
 	ready = request("/readyz")
 	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "stopping") {
@@ -846,7 +885,7 @@ func TestNativeAgentMetricsUsePrivateRegistry(t *testing.T) {
 		t.Fatalf("metrics body does not contain initial readiness gauge: %s", recorder.Body.String())
 	}
 
-	status.markApplied(policy.CompileResult{}, false)
+	status.recordReconciliation(t.Context(), 0, committedResult(policy.CompileResult{}), nil, 0, false)
 	recorder = httptest.NewRecorder()
 	status.server.Handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(recorder.Body.String(), "ztap_agent_ready 1") || !strings.Contains(recorder.Body.String(), "ztap_agent_enforcing 1") {
@@ -882,7 +921,7 @@ func TestNativeAgentHTTPCloseMarksStopping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start status server: %v", err)
 	}
-	status.markApplied(policy.CompileResult{}, false)
+	status.recordReconciliation(t.Context(), 0, committedResult(policy.CompileResult{}), nil, 0, false)
 	if err := status.close(context.Background()); err != nil {
 		t.Fatalf("close status server: %v", err)
 	}
@@ -914,11 +953,11 @@ func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
 		}
 	}()
 
-	status.recordReconciliation(3, policy.CompileResult{
+	status.recordReconciliation(t.Context(), 3, committedResult(policy.CompileResult{
 		PolicySet: policy.PolicySet{Subjects: []policy.Subject{{CgroupID: 7}, {CgroupID: 8, Quarantined: policy.DirectionIngress}}},
 		Rejected:  []policy.RejectedPolicy{{Namespace: "apps", Name: "bad"}},
-	}, nil, 250*time.Millisecond, false)
-	status.recordReconciliation(0, policy.CompileResult{}, context.Canceled, 50*time.Millisecond, false)
+	}), nil, 250*time.Millisecond, false)
+	status.recordReconciliation(t.Context(), 0, enforcer.ReconcileResult{}, context.Canceled, 50*time.Millisecond, false)
 	provider := &staticEngineMetricsProvider{snapshot: enforcer.EngineMetricsSnapshot{
 		ActivePolicyEpoch:   9,
 		Decisions:           []enforcer.EngineDecisionMetric{{Action: "blocked", Direction: "ingress", Reason: "rule", Count: 4}},
@@ -956,6 +995,158 @@ func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
 			t.Fatalf("metrics body missing %q:\n%s", want, body)
 		}
 	}
+}
+
+func TestNativeAgentReportsActivePolicyOnStatusFailure(t *testing.T) {
+	status, err := startNativeAgentHTTPWithListener("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = status.close(context.Background()) }()
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+	var logs bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+
+	active := enforcer.ReconcileResult{
+		CompileResult: policy.CompileResult{
+			PolicySet: policy.PolicySet{
+				Subjects:          []policy.Subject{{CgroupID: 41, Quarantined: policy.DirectionIngress}, {CgroupID: 42}},
+				Rules:             []policy.Rule{{CgroupID: 42}},
+				ClassifiedCgroups: []uint64{41, 42},
+			},
+			Rejected: []policy.RejectedPolicy{{Name: "unsupported"}},
+		},
+		Apply: enforcer.ApplyResult{Disposition: enforcer.Committed, Epoch: 12, StateKnown: true, CleanupPending: true},
+	}
+	telemetry := nativeSnapshotTelemetry{classificationObservedAt: map[uint64]time.Time{41: time.Now(), 42: time.Now()}}
+	statusErr := errors.New("injected status write failure")
+	reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
+		return active, 3, telemetry, statusErr
+	}
+	err = runNativeAgentReconciliation(t.Context(), make(chan struct{}), nil, status, NativeAgentOptions{}, reconcile)
+	if !errors.Is(err, statusErr) {
+		t.Fatalf("startup failure = %v", err)
+	}
+	for _, want := range []string{"policy is active", "disposition=committed", "policy_epoch=12", "cleanup_pending=true", "new_classifications=2"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("missing %q in logs: %s", want, logs.String())
+		}
+	}
+
+	request := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRecorder()
+		status.server.Handler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, path, nil))
+		return r
+	}
+	ready := request("/readyz")
+	if ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), `"reason":"status_error"`) || !strings.Contains(ready.Body.String(), `"enforcing":true`) {
+		t.Fatalf("status failure readiness = %d %s", ready.Code, ready.Body.String())
+	}
+	checkMetrics := func(want ...string) {
+		t.Helper()
+		body := request("/metrics").Body.String()
+		for _, sample := range want {
+			if !strings.Contains(body, "\n"+sample+"\n") {
+				t.Errorf("missing metric %q", sample)
+			}
+		}
+	}
+	checkMetrics("ztap_agent_ready 0", "ztap_agent_enforcing 1", "ztap_active_policy_epoch 12",
+		"ztap_compiled_rules 1", "ztap_enforced_cgroups 2", "ztap_quarantined_cgroups 1",
+		"ztap_policy_cleanup_pending 1", "ztap_pod_start_classification_delay_seconds_count 2",
+		`ztap_network_policies{state="observed"} 3`, `ztap_network_policies{state="rejected"} 1`,
+		`ztap_policy_reconciliations_total{result="error"} 1`,
+		`ztap_policy_reconciliation_dispositions_total{disposition="committed"} 1`,
+		"ztap_last_successful_reconciliation_timestamp_seconds 0")
+
+	// A subsequent invalid snapshot must not replace the active gauges.
+	status.recordReconciliation(t.Context(), 0, enforcer.ReconcileResult{}, errors.New("invalid input"), 0, false)
+	checkMetrics("ztap_enforced_cgroups 2", "ztap_active_policy_epoch 12", "ztap_policy_cleanup_pending 1",
+		`ztap_policy_reconciliation_dispositions_total{disposition="not_committed"} 1`)
+	active.Apply = enforcer.ApplyResult{Disposition: enforcer.Unchanged, Epoch: 12, StateKnown: true}
+	status.recordReconciliation(t.Context(), 3, active, nil, 0, false)
+	checkMetrics("ztap_policy_cleanup_pending 0", "ztap_active_policy_epoch 12",
+		`ztap_policy_reconciliation_dispositions_total{disposition="unchanged"} 1`)
+	if ready := request("/readyz"); ready.Code != http.StatusServiceUnavailable || !strings.Contains(ready.Body.String(), "quarantined") {
+		t.Fatalf("status recovery missed quarantine: %d %s", ready.Code, ready.Body.String())
+	}
+}
+
+func TestNativeAgentReportsKnownEpochZeroAfterCleanup(t *testing.T) {
+	status, err := startNativeAgentHTTPWithListener("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = status.close(context.Background()) }()
+	status.setEngineMetricsProvider(&staticEngineMetricsProvider{snapshot: enforcer.EngineMetricsSnapshot{CleanupPending: true}})
+	status.refreshEngineMetrics()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+
+	check := func(result enforcer.ApplyResult, wantPending string) {
+		t.Helper()
+		logs.Reset()
+		failure := errors.New("proposal failed")
+		reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
+			return enforcer.ReconcileResult{Apply: result}, 0, nativeSnapshotTelemetry{}, failure
+		}
+		if err := runNativeAgentReconciliation(t.Context(), make(chan struct{}), nil, status, NativeAgentOptions{}, reconcile); !errors.Is(err, failure) {
+			t.Fatalf("startup error = %v", err)
+		}
+		r := httptest.NewRecorder()
+		status.server.Handler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if !strings.Contains(r.Body.String(), "\nztap_policy_cleanup_pending "+wantPending+"\n") || status.enforcing || status.ready {
+			t.Fatalf("expected cleanup_pending=%s and no enforcement for %+v", wantPending, result)
+		}
+		if strings.Contains(logs.String(), "policy_epoch=0") != result.StateKnown || strings.Contains(logs.String(), "cleanup_pending=false") != result.StateKnown {
+			t.Fatalf("incorrect installed state in log: %s", logs.String())
+		}
+	}
+	check(enforcer.ApplyResult{}, "1")
+	check(enforcer.ApplyResult{StateKnown: true}, "0")
+}
+
+func TestNativeAgentRetriesLifecycleWithoutRepeatingClassification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		status := &nativeAgentHTTP{}
+		dirty := make(chan struct{}, 1)
+		calls := 0
+		result := committedResult(policy.CompileResult{})
+		observations := nativeSnapshotTelemetry{classificationObservedAt: map[uint64]time.Time{42: time.Now()}}
+		reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
+			calls++
+			switch calls {
+			case 1:
+				signalNativeAgentDirty(dirty)
+			case 2:
+				result.PolicySet.ClassifiedCgroups = []uint64{42}
+				result.Apply.Epoch = 2
+				return result, 0, observations, errors.New("status publication failed")
+			case 3, 4:
+				if status.ready || !status.enforcing || status.reason != "status_error" {
+					t.Fatalf("status failure on call %d: ready=%t enforcing=%t reason=%s", calls, status.ready, status.enforcing, status.reason)
+				}
+				if at, ok := status.classifiedCgroups[42]; !ok || !at.IsZero() {
+					t.Fatal("missing classification sample at the original commit")
+				}
+				result.Apply.Disposition = enforcer.Unchanged
+				if calls == 3 {
+					return result, 0, observations, errors.New("status still unavailable")
+				}
+			default:
+				t.Fatal("unexpected additional retry")
+			}
+			return result, 0, observations, nil
+		}
+		if err := runNativeAgentReconciliation(ctx, dirty, nil, status, NativeAgentOptions{}, reconcile); err != nil || calls != 4 || !status.ready {
+			t.Fatalf("status retry: calls=%d ready=%t err=%v", calls, status.ready, err)
+		}
+	})
 }
 
 func TestNativeAgentReportsClassificationDelayAndUnresolvedContainers(t *testing.T) {
@@ -1040,14 +1231,14 @@ func TestNativeAgentLogsRejectedPolicyOncePerGeneration(t *testing.T) {
 		Field:      "spec.egress",
 		Message:    "unsupported protocol",
 	}}
-	result := policy.CompileResult{Rejected: rejected}
-	logNativeReconcile(options, "reconcile-1", 1, time.Millisecond, result, 0, nativeClassificationReport{}, state)
+	result := committedResult(policy.CompileResult{Rejected: rejected})
+	logNativeReconcile(options, "reconcile-1", 1, time.Millisecond, result, 0, nativeClassificationReport{}, nil, state)
 	// An apply retry with the same rejection must not duplicate the policy
 	// diagnostic, even though the aggregate failure is logged again.
-	logNativeReconcileFailure(options, "reconcile-2", 1, time.Millisecond, result, 0, errors.New("transient apply failure"), false, state)
-	logNativeReconcile(options, "reconcile-3", 1, time.Millisecond, result, 0, nativeClassificationReport{}, state)
+	logNativeReconcile(options, "reconcile-2", 1, time.Millisecond, enforcer.ReconcileResult{CompileResult: result.CompileResult}, 0, nativeClassificationReport{}, errors.New("transient apply failure"), state)
+	logNativeReconcile(options, "reconcile-3", 1, time.Millisecond, result, 0, nativeClassificationReport{}, nil, state)
 	rejected[0].Message = "the same resource is still unsupported"
-	logNativeReconcile(options, "reconcile-3b", 1, time.Millisecond, policy.CompileResult{Rejected: rejected}, 0, nativeClassificationReport{}, state)
+	logNativeReconcile(options, "reconcile-3b", 1, time.Millisecond, committedResult(policy.CompileResult{Rejected: rejected}), 0, nativeClassificationReport{}, nil, state)
 	if got := strings.Count(output.String(), "native policy rejected"); got != 1 {
 		t.Fatalf("rejected diagnostic count for one generation = %d, want 1; logs:\n%s", got, output.String())
 	}
@@ -1055,7 +1246,7 @@ func TestNativeAgentLogsRejectedPolicyOncePerGeneration(t *testing.T) {
 	// A new Kubernetes generation is a new diagnostic, even when the field
 	// error text is unchanged.
 	rejected[0].Generation = 4
-	logNativeReconcile(options, "reconcile-4", 1, time.Millisecond, policy.CompileResult{Rejected: rejected}, 0, nativeClassificationReport{}, state)
+	logNativeReconcile(options, "reconcile-4", 1, time.Millisecond, committedResult(policy.CompileResult{Rejected: rejected}), 0, nativeClassificationReport{}, nil, state)
 	if got := strings.Count(output.String(), "native policy rejected"); got != 2 {
 		t.Fatalf("rejected diagnostic count after generation change = %d, want 2; logs:\n%s", got, output.String())
 	}
@@ -1377,24 +1568,24 @@ func TestNativeAgentResolutionFailureAtStartupAndAfterSuccess(t *testing.T) {
 				status := &nativeAgentHTTP{reason: "starting"}
 				dirty := make(chan struct{}, 1)
 				calls := 0
-				reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+				reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 					calls++
 					if !initial && calls == 1 {
 						signalNativeAgentDirty(dirty)
-						return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+						return committedResult(policy.CompileResult{}), 0, nativeSnapshotTelemetry{}, nil
 					}
 					if !initial && calls == 3 {
 						if status.ready || status.reason != "apply_error" {
 							t.Fatalf("retry readiness = %t/%s", status.ready, status.reason)
 						}
 						cancel()
-						return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+						return committedResult(policy.CompileResult{}), 0, nativeSnapshotTelemetry{}, nil
 					}
 					if !initial && !status.ready {
 						t.Fatal("first reconciliation did not establish readiness")
 					}
 					_, err := policy.CompileNativePolicies(nil, policy.ResolutionInput{})
-					return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, err
+					return enforcer.ReconcileResult{}, 0, nativeSnapshotTelemetry{}, err
 				}
 				err := runNativeAgentReconciliation(ctx, dirty, nil, status, NativeAgentOptions{NodeName: "node-a"}, reconcile)
 				if initial {

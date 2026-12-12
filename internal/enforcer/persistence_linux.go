@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -265,17 +264,25 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 	if err := store.recoverGuardLinks(spec); err != nil {
 		return nil, err
 	}
-	links, candidates, err := store.recoverLinks(active, encoded)
+	links, candidates, err := store.recoverLinks(encoded)
 	if err != nil {
 		return nil, err
 	}
+	// Check and update every recovered link, including interrupted candidates,
+	// but only committed pairs are eligible for reuse by the engine.
+	pairs := make([]*durableLinkPair, 0, len(links)+len(candidates))
+	committed := make(map[uint64]subjectLink, len(links))
+	for id, pair := range links {
+		pairs = append(pairs, pair)
+		committed[id] = pair
+	}
+	for _, pair := range candidates {
+		pairs = append(pairs, pair)
+	}
 	defer func() {
 		if resultErr != nil {
-			for _, handle := range links {
-				_ = handle.Close()
-			}
-			for _, handle := range candidates {
-				_ = handle.Close()
+			for _, pair := range pairs {
+				_ = pair.Close()
 			}
 		}
 	}()
@@ -284,7 +291,7 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 	}
 	// An interrupted restart can leave the registry full. Reclaim unused
 	// generations after verifying every surviving subject and guard link.
-	if err := store.retirePrograms(links, candidates); err != nil {
+	if err := store.retirePrograms(pairs); err != nil {
 		return nil, err
 	}
 	// Register/pin the generation before any link can reference it. A crash
@@ -293,24 +300,24 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 		return nil, err
 	}
 	store.ObserveCheckpoint("programs-pinned")
-	if err := store.updateRecoveredLinks(links, candidates); err != nil {
+	if err := store.updateRecoveredLinks(pairs); err != nil {
 		return nil, err
 	}
 	if err := store.installGuard(ctx, options.Guard, beforeRuntime); err != nil {
 		return nil, err
 	}
-	if err := store.retirePrograms(links, candidates); err != nil {
+	if err := store.retirePrograms(pairs); err != nil {
 		return nil, err
 	}
 	linker := &linuxSubjectLinker{
 		egress: store.collection.Programs["ztap_egress"], ingress: store.collection.Programs["ztap_ingress"],
 		cgroupStorage: store.maps["attached_cgroup"], store: store}
 	core := newEngineCore(store, linker, options.Logger)
-	if err := core.recover(active, encoded, links); err != nil {
+	if err := core.recover(active, encoded, committed); err != nil {
 		return nil, err
 	}
 	for id, handle := range candidates {
-		core.orphanLinks[id] = []io.Closer{handle}
+		core.orphanLinks[id] = []subjectLink{handle}
 	}
 	if err := store.writeAgentStatus(); err != nil {
 		return nil, err
@@ -861,7 +868,7 @@ func (s *linuxEngineStore) validatePinInventory(entries []os.DirEntry, spec *ebp
 	return nil
 }
 
-func (s *linuxEngineStore) retirePrograms(active map[uint64]io.Closer, candidates map[uint64]*durableLinkPair) error {
+func (s *linuxEngineStore) retirePrograms(pairs []*durableLinkPair) error {
 	// Only entries recovered from the previous registry are candidates.
 	if len(s.programs) == 0 && len(s.stalePrograms) == 0 {
 		return nil
@@ -877,13 +884,6 @@ func (s *linuxEngineStore) retirePrograms(active map[uint64]io.Closer, candidate
 				used[info.Program] = true
 			}
 		}
-	}
-	pairs := make([]*durableLinkPair, 0, len(active)+len(candidates))
-	for _, handle := range active {
-		pairs = append(pairs, handle.(*durableLinkPair))
-	}
-	for _, handle := range candidates {
-		pairs = append(pairs, handle)
 	}
 	for _, pair := range pairs {
 		for _, handle := range pair.links {
@@ -937,12 +937,12 @@ func (s *linuxEngineStore) programGeneration() (string, error) {
 	return fmt.Sprintf("v%d-%x", durableSemantics, digest[:8]), nil
 }
 
-func (s *linuxEngineStore) recoverLinks(_ activeConfiguration, encoded encodedPolicySet) (_ map[uint64]io.Closer, _ map[uint64]*durableLinkPair, resultErr error) {
+func (s *linuxEngineStore) recoverLinks(encoded encodedPolicySet) (_ map[uint64]*durableLinkPair, _ map[uint64]*durableLinkPair, resultErr error) {
 	active := make(map[uint64]bool)
 	for _, subject := range encoded.Subjects {
 		active[subject.Key.CgroupID] = true
 	}
-	links := make(map[uint64]io.Closer)
+	links := make(map[uint64]*durableLinkPair)
 	candidates := make(map[uint64]*durableLinkPair)
 	defer func() {
 		if resultErr != nil {
@@ -1020,14 +1020,7 @@ func (s *linuxEngineStore) recoverLinks(_ activeConfiguration, encoded encodedPo
 	return links, candidates, nil
 }
 
-func (s *linuxEngineStore) updateRecoveredLinks(active map[uint64]io.Closer, candidates map[uint64]*durableLinkPair) error {
-	pairs := make([]*durableLinkPair, 0, len(active)+len(candidates))
-	for _, handle := range active {
-		pairs = append(pairs, handle.(*durableLinkPair))
-	}
-	for _, pair := range candidates {
-		pairs = append(pairs, pair)
-	}
+func (s *linuxEngineStore) updateRecoveredLinks(pairs []*durableLinkPair) error {
 	for _, pair := range pairs {
 		live, err := s.ownerLive(s.owners[pair.cgroupID])
 		if err != nil {
@@ -1113,7 +1106,7 @@ func (p *durableLinkPair) Remove() error {
 	return nil
 }
 
-func (l *linuxSubjectLinker) Attach(ctx context.Context, owner WorkloadIdentity) (io.Closer, error) {
+func (l *linuxSubjectLinker) Attach(ctx context.Context, owner WorkloadIdentity) (subjectLink, error) {
 	if ctx == nil {
 		return nil, errors.New("attach cgroup context is nil")
 	}

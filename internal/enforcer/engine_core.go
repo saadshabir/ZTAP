@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"slices"
@@ -20,16 +19,25 @@ type activeConfiguration struct {
 }
 
 type enginePolicyStore interface {
+	ValidateCandidate(context.Context, Candidate) error
+	MarkEnforcing() error
+	MarkStopping() error
 	ClearSlot(uint32) error
 	// PopulateSlot accepts a normalized snapshot encoded for slot zero.
 	PopulateSlot(context.Context, uint32, encodedPolicySet, map[uint64]WorkloadIdentity) error
+	// Flip returns an error only if the previous configuration is still active.
 	Flip(activeConfiguration) error
 	WaitQuiescent(context.Context, uint32) error
 	Close() error
 }
 
+type subjectLink interface {
+	Close() error  // Release only local descriptors, preserving pins.
+	Remove() error // Intentionally remove a candidate or obsolete attachment.
+}
+
 type subjectLinker interface {
-	Attach(context.Context, WorkloadIdentity) (io.Closer, error)
+	Attach(context.Context, WorkloadIdentity) (subjectLink, error)
 }
 
 type engineCore struct {
@@ -40,8 +48,8 @@ type engineCore struct {
 	active              activeConfiguration
 	applied             encodedPolicySet
 	hasApplied          bool
-	links               map[uint64]io.Closer
-	orphanLinks         map[uint64][]io.Closer
+	links               map[uint64]subjectLink
+	orphanLinks         map[uint64][]subjectLink
 	pendingCleanup      *uint32
 	slotCleanupFailures uint64
 	closed              bool
@@ -56,8 +64,8 @@ func newEngineCore(store enginePolicyStore, linker subjectLinker, logger *slog.L
 		store:       store,
 		linker:      linker,
 		logger:      logger,
-		links:       make(map[uint64]io.Closer),
-		orphanLinks: make(map[uint64][]io.Closer),
+		links:       make(map[uint64]subjectLink),
+		orphanLinks: make(map[uint64][]subjectLink),
 		active:      activeConfiguration{Slot: 0, PolicyEpoch: 0},
 	}
 }
@@ -73,144 +81,96 @@ func (e *engineCore) ClassifiedCgroups() []uint64 {
 	return ids
 }
 
-func (e *engineCore) Apply(ctx context.Context, desired Candidate) error {
-	return e.ApplyWithPolicyEpoch(ctx, desired, nil)
+func (e *engineCore) Apply(ctx context.Context, desired Candidate) (ApplyResult, error) {
+	return e.ApplyWithMetadata(ctx, desired, nil)
 }
 
-// ApplyWithPolicyEpoch lets a caller publish metadata atomically with the
-// slot flip. The callback must call and return commit's result. A nil commit
-// means the validated snapshot already matches the active policy epoch.
-func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired Candidate, publish func(epoch uint64, commit func() error) error) error {
+// ApplyWithMetadata serializes metadata readers with policy publication. Only
+// the engine can attempt a flip or decide whether rollback is still safe.
+func (e *engineCore) ApplyWithMetadata(ctx context.Context, desired Candidate, metadata EpochMetadata) (ApplyResult, error) {
 	if ctx == nil {
-		return errors.New("apply context is nil")
+		return ApplyResult{}, errors.New("apply context is nil")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return ApplyResult{}, err
 	}
-	// Normalize once for comparison, identity validation, and population.
-	// Keep these keys encoded for slot zero so equality is independent of the
-	// active slot, including when the committed contents came from recovery.
-	encoded, err := encodePolicySet(0, desired.Policy)
-	if err != nil {
-		return err
-	}
-
 	if err := lockEngineMutex(ctx, &e.mu); err != nil {
-		return err
+		return ApplyResult{}, err
 	}
 	defer e.mu.Unlock()
+
+	disposition, err := e.applyLocked(ctx, desired, metadata)
+	return ApplyResult{
+		Disposition:    disposition,
+		Epoch:          e.active.PolicyEpoch,
+		StateKnown:     true,
+		CleanupPending: e.cleanupPending(),
+	}, err
+}
+
+func (e *engineCore) cleanupPending() bool {
+	return e.pendingCleanup != nil || len(e.orphanLinks) != 0
+}
+
+func (e *engineCore) applyLocked(ctx context.Context, desired Candidate, metadata EpochMetadata) (Disposition, error) {
 	if e.closed {
-		return errors.New("eBPF engine is closed")
+		return NotCommitted, errors.New("eBPF engine is closed")
 	}
-	// Identity uncertainty rejects the whole transaction, including the no-op
-	// path. A synchronized informer cache may still omit a live container.
-	if validator, ok := e.store.(interface {
-		ValidateCandidate(context.Context, Candidate) error
-	}); ok {
-		if err := validator.ValidateCandidate(ctx, desired); err != nil {
-			return fmt.Errorf("preserve committed enforcement: %w", err)
-		}
+	// Normalize once for comparison and population. Slot zero keeps equality
+	// independent of the active slot, including after recovery.
+	encoded, err := encodePolicySet(0, desired.Policy)
+	if err != nil {
+		return NotCommitted, err
 	}
-	if e.pendingCleanup != nil {
-		if err := e.reclaimPendingSlot(ctx, 1-e.active.Slot); err != nil {
-			return err
-		}
-	}
-	if err := e.retryOrphanLinks(); err != nil {
-		return fmt.Errorf("retry cleanup of candidate cgroup links: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+	// Identity uncertainty rejects even a no-op. A synchronized informer
+	// cache may still omit a live container.
+	if err := e.store.ValidateCandidate(ctx, desired); err != nil {
+		return NotCommitted, fmt.Errorf("preserve committed enforcement: %w", err)
 	}
 	if e.active.Slot > 1 {
-		return fmt.Errorf("invalid active policy slot %d", e.active.Slot)
+		return NotCommitted, fmt.Errorf("invalid active policy slot %d", e.active.Slot)
+	}
+	if err := e.reclaimPendingSlot(ctx, 1-e.active.Slot); err != nil {
+		return NotCommitted, err
+	}
+	if err := e.retryOrphanLinks(); err != nil {
+		return NotCommitted, fmt.Errorf("retry cleanup of candidate cgroup links: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return NotCommitted, err
 	}
 	if e.hasApplied && equalEncodedPolicySets(e.applied, encoded) {
-		if err := e.reclaimPendingSlot(ctx, 1-e.active.Slot); err != nil {
-			return err
+		e.removeObsoleteLinks(encoded.Subjects)
+		if metadata != nil {
+			metadata.Lock()
+			metadata.Publish(e.active.PolicyEpoch, Unchanged)
+			metadata.Unlock()
 		}
-		e.closeRemovedLinks(encoded.Subjects)
-		if publish != nil {
-			if err := publish(e.active.PolicyEpoch, nil); err != nil {
-				return err
-			}
-		}
-		return e.markEnforcing()
+		return Unchanged, e.markEnforcing()
 	}
 	if e.active.PolicyEpoch == math.MaxUint64 {
-		return errors.New("policy epoch exhausted")
+		return NotCommitted, errors.New("policy epoch exhausted")
 	}
 
 	candidate := activeConfiguration{
 		Slot:        1 - e.active.Slot,
 		PolicyEpoch: e.active.PolicyEpoch + 1,
 	}
-	if err := e.reclaimPendingSlot(ctx, candidate.Slot); err != nil {
-		return err
-	}
 	if err := e.store.ClearSlot(candidate.Slot); err != nil {
 		e.slotCleanupFailures++
 		e.pendingCleanup = slotPointer(candidate.Slot)
-		return fmt.Errorf("clear inactive policy slot %d: %w", candidate.Slot, err)
+		return NotCommitted, fmt.Errorf("clear inactive policy slot %d: %w", candidate.Slot, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return NotCommitted, err
 	}
-	if err := e.store.PopulateSlot(ctx, candidate.Slot, encoded, desired.Owners); err != nil {
-		cleanupErr := e.store.ClearSlot(candidate.Slot)
-		if cleanupErr != nil {
-			e.slotCleanupFailures++
-			e.logger.Warn("failed to clear partially populated policy slot", "slot", candidate.Slot, "error", cleanupErr)
-			e.pendingCleanup = slotPointer(candidate.Slot)
-		}
-		return errors.Join(fmt.Errorf("populate inactive policy slot %d: %w", candidate.Slot, err),
-			wrapCleanupError(candidate.Slot, cleanupErr))
+	newLinks, err := e.prepareCandidate(ctx, candidate.Slot, encoded, desired.Owners)
+	if err != nil {
+		return NotCommitted, e.rollbackCandidate(candidate.Slot, newLinks, err)
 	}
-	if err := ctx.Err(); err != nil {
-		return e.rollbackCandidate(candidate.Slot, nil, err)
-	}
-	e.observeCheckpoint("inactive-slot-populated")
-
-	newLinks := make(map[uint64]io.Closer)
-	for _, subject := range encoded.Subjects {
-		cgroupID := subject.Key.CgroupID
-		if _, exists := e.links[cgroupID]; exists {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return e.rollbackCandidate(candidate.Slot, newLinks, err)
-		}
-		link, err := e.linker.Attach(ctx, desired.Owners[cgroupID])
-		if err != nil {
-			if link != nil {
-				if closeErr := removeSubjectLink(link); closeErr != nil {
-					e.orphanLinks[cgroupID] = append(e.orphanLinks[cgroupID], link)
-					err = errors.Join(err, fmt.Errorf("close partial link: %w", closeErr))
-				}
-			}
-			return e.rollbackCandidate(candidate.Slot, newLinks,
-				fmt.Errorf("attach policy programs to cgroup %d: %w", cgroupID, err))
-		}
-		if link == nil {
-			return e.rollbackCandidate(candidate.Slot, newLinks,
-				fmt.Errorf("attach policy programs to cgroup %d: linker returned no link", cgroupID))
-		}
-		newLinks[cgroupID] = link
-	}
-
-	if err := ctx.Err(); err != nil {
-		return e.rollbackCandidate(candidate.Slot, newLinks, err)
-	}
-	e.observeCheckpoint("candidate-links-pinned")
-	var flipErr error
-	if publish == nil {
-		flipErr = e.store.Flip(candidate)
-	} else {
-		flipErr = publish(candidate.PolicyEpoch, func() error { return e.store.Flip(candidate) })
-	}
-	if flipErr != nil {
-		return e.rollbackCandidate(candidate.Slot, newLinks,
-			fmt.Errorf("commit active slot %d at epoch %d: %w", candidate.Slot, candidate.PolicyEpoch, flipErr))
+	if err := e.commit(ctx, candidate, metadata); err != nil {
+		return NotCommitted, e.rollbackCandidate(candidate.Slot, newLinks,
+			fmt.Errorf("commit active slot %d at epoch %d: %w", candidate.Slot, candidate.PolicyEpoch, err))
 	}
 	e.observeCheckpoint("active-config-committed")
 
@@ -224,10 +184,65 @@ func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired Candidate
 	for cgroupID, link := range newLinks {
 		e.links[cgroupID] = link
 	}
-	e.closeRemovedLinks(encoded.Subjects)
+	e.removeObsoleteLinks(encoded.Subjects)
 	e.reclaimCommittedSlot(old.Slot)
-	if statusErr != nil {
-		return statusErr
+	return Committed, statusErr
+}
+
+// prepareCandidate returns all new handles, including partial attachments,
+// so every failure before publication follows the same rollback path.
+func (e *engineCore) prepareCandidate(ctx context.Context, slot uint32, encoded encodedPolicySet, owners map[uint64]WorkloadIdentity) (map[uint64]subjectLink, error) {
+	if err := e.store.PopulateSlot(ctx, slot, encoded, owners); err != nil {
+		return nil, fmt.Errorf("populate inactive policy slot %d: %w", slot, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	e.observeCheckpoint("inactive-slot-populated")
+
+	newLinks := make(map[uint64]subjectLink)
+	for _, subject := range encoded.Subjects {
+		id := subject.Key.CgroupID
+		if _, exists := e.links[id]; exists {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return newLinks, err
+		}
+		link, err := e.linker.Attach(ctx, owners[id])
+		if link != nil {
+			newLinks[id] = link
+		}
+		if err != nil {
+			return newLinks, fmt.Errorf("attach policy programs to cgroup %d: %w", id, err)
+		}
+		if link == nil {
+			return newLinks, fmt.Errorf("attach policy programs to cgroup %d: linker returned no link", id)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return newLinks, err
+	}
+	e.observeCheckpoint("candidate-links-pinned")
+	return newLinks, nil
+}
+
+// A new-epoch flow can arrive during Flip. Hold the reader barrier only
+// through the flip and metadata install, never through status or reclamation.
+// An error from this method always means the active configuration is intact.
+func (e *engineCore) commit(ctx context.Context, candidate activeConfiguration, metadata EpochMetadata) error {
+	if metadata != nil {
+		metadata.Lock()
+		defer metadata.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := e.store.Flip(candidate); err != nil {
+		return err
+	}
+	if metadata != nil {
+		metadata.Publish(candidate.PolicyEpoch, Committed)
 	}
 	return nil
 }
@@ -238,10 +253,8 @@ func equalEncodedPolicySets(a, b encodedPolicySet) bool {
 }
 
 func (e *engineCore) markEnforcing() error {
-	if lifecycle, ok := e.store.(interface{ MarkEnforcing() error }); ok {
-		if err := lifecycle.MarkEnforcing(); err != nil {
-			return fmt.Errorf("publish enforcing lifecycle status: %w", err)
-		}
+	if err := e.store.MarkEnforcing(); err != nil {
+		return fmt.Errorf("publish enforcing lifecycle status: %w", err)
 	}
 	return nil
 }
@@ -292,14 +305,14 @@ func (e *engineCore) reclaimPendingSlot(ctx context.Context, candidateSlot uint3
 	return nil
 }
 
-func (e *engineCore) rollbackCandidate(slot uint32, newLinks map[uint64]io.Closer, cause error) error {
+func (e *engineCore) rollbackCandidate(slot uint32, newLinks map[uint64]subjectLink, cause error) error {
 	var rollbackErrors []error
 	for cgroupID, link := range newLinks {
-		if err := removeSubjectLink(link); err != nil {
+		if err := link.Remove(); err != nil {
 			// Keep ownership separately from active links. A failed candidate may
 			// have only one direction attached and must never be reused as active.
 			e.orphanLinks[cgroupID] = append(e.orphanLinks[cgroupID], link)
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("close candidate link for cgroup %d: %w", cgroupID, err))
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("remove candidate link for cgroup %d: %w", cgroupID, err))
 		}
 	}
 	if err := e.store.ClearSlot(slot); err != nil {
@@ -315,9 +328,9 @@ func (e *engineCore) retryOrphanLinks() error {
 	for cgroupID, links := range e.orphanLinks {
 		remaining := links[:0]
 		for _, link := range links {
-			if err := removeSubjectLink(link); err != nil {
+			if err := link.Remove(); err != nil {
 				remaining = append(remaining, link)
-				closeErrors = append(closeErrors, fmt.Errorf("close candidate link for cgroup %d: %w", cgroupID, err))
+				closeErrors = append(closeErrors, fmt.Errorf("remove candidate link for cgroup %d: %w", cgroupID, err))
 			}
 		}
 		if len(remaining) == 0 {
@@ -329,7 +342,7 @@ func (e *engineCore) retryOrphanLinks() error {
 	return errors.Join(closeErrors...)
 }
 
-func (e *engineCore) closeRemovedLinks(subjects []encodedSubjectState) {
+func (e *engineCore) removeObsoleteLinks(subjects []encodedSubjectState) {
 	desired := make(map[uint64]struct{}, len(subjects))
 	for _, subject := range subjects {
 		desired[subject.Key.CgroupID] = struct{}{}
@@ -338,14 +351,12 @@ func (e *engineCore) closeRemovedLinks(subjects []encodedSubjectState) {
 		if _, keep := desired[cgroupID]; keep {
 			continue
 		}
-		if err := removeSubjectLink(link); err != nil {
+		if err := link.Remove(); err != nil {
 			e.logger.Warn("failed to detach removed subject cgroup", "cgroup_id", cgroupID, "error", err)
 			// The committed policy no longer selects this cgroup. Keep any
 			// partially detached link separate so a future Apply retries it
 			// before attaching a fresh pair for the same cgroup.
 			e.orphanLinks[cgroupID] = append(e.orphanLinks[cgroupID], link)
-			delete(e.links, cgroupID)
-			continue
 		}
 		delete(e.links, cgroupID)
 	}
@@ -378,12 +389,9 @@ func (e *engineCore) Close() error {
 
 	var closeErrors []error
 	if !e.storeClosed {
-		if lifecycle, ok := e.store.(interface{ MarkStopping() error }); ok {
-			// This is controller lifecycle only. Pinned enforcement survives
-			// release of every local descriptor, including on startup failure.
-			if err := lifecycle.MarkStopping(); err != nil {
-				closeErrors = append(closeErrors, fmt.Errorf("publish stopping lifecycle status: %w", err))
-			}
+		// Pinned enforcement survives release of every local descriptor.
+		if err := e.store.MarkStopping(); err != nil {
+			closeErrors = append(closeErrors, fmt.Errorf("publish stopping lifecycle status: %w", err))
 		}
 	}
 	for cgroupID, link := range e.links {
@@ -408,7 +416,7 @@ func (e *engineCore) Close() error {
 		}
 	}
 	// Keep the collection alive when any attachment is still owned. A later
-	// Close call can retry detachment before releasing the programs and maps.
+	// Close call can retry local handle closure before releasing the programs and maps.
 	if len(e.links) == 0 && len(e.orphanLinks) == 0 && !e.storeClosed {
 		if err := e.store.Close(); err != nil {
 			closeErrors = append(closeErrors, err)
@@ -419,16 +427,7 @@ func (e *engineCore) Close() error {
 	return errors.Join(closeErrors...)
 }
 
-// Close releases a local handle. Remove is reserved for an uncommitted
-// candidate or an obsolete subject after the authoritative kernel commit.
-func removeSubjectLink(handle io.Closer) error {
-	if removable, ok := handle.(interface{ Remove() error }); ok {
-		return removable.Remove()
-	}
-	return handle.Close()
-}
-
-func (e *engineCore) recover(active activeConfiguration, encoded encodedPolicySet, links map[uint64]io.Closer) error {
+func (e *engineCore) recover(active activeConfiguration, encoded encodedPolicySet, links map[uint64]subjectLink) error {
 	if active.Slot > 1 {
 		return fmt.Errorf("invalid recovered policy slot %d", active.Slot)
 	}
@@ -449,11 +448,4 @@ func (e *engineCore) recover(active activeConfiguration, encoded encodedPolicySe
 
 func slotPointer(slot uint32) *uint32 {
 	return &slot
-}
-
-func wrapCleanupError(slot uint32, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("clear partially populated policy slot %d: %w", slot, err)
 }

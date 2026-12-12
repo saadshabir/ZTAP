@@ -40,7 +40,7 @@ type nativeSnapshotTelemetry struct {
 	valid                       bool
 }
 
-type nativeAgentReconcileFunc func() (policy.CompileResult, int, nativeSnapshotTelemetry, error)
+type nativeAgentReconcileFunc func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error)
 
 // runNativeKubernetesAgent owns one informer-cache snapshot and one
 // instance-owned engine for the life of the process. Every relevant event causes a
@@ -193,14 +193,18 @@ func runNativeKubernetesAgent(ctx context.Context, client nativeKubernetesClient
 		return err
 	}
 
-	reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+	reconcile := func() (enforcer.ReconcileResult, int, nativeSnapshotTelemetry, error) {
 		policies, input, telemetry, err := nativePolicySnapshot(options.NodeName, networkinglisters.NewNetworkPolicyLister(policyInformer.GetIndexer()), corelisters.NewPodLister(podInformer.GetIndexer()), corelisters.NewNamespaceLister(namespaceInformer.GetIndexer()), corelisters.NewNodeLister(nodeInformer.GetIndexer()), resolver)
 		if err != nil {
-			return policy.CompileResult{}, 0, telemetry, err
+			return enforcer.ReconcileResult{}, 0, telemetry, err
 		}
 		applyEngine := engine
 		if decisionHistory != nil {
-			applyEngine = flowAttributingEngine{LinuxEngine: linuxEngine, history: decisionHistory, subjects: flowSubjects(input.Pods)}
+			applyEngine = flowAttributingEngine{
+				LinuxEngine: linuxEngine,
+				history:     decisionHistory,
+				subjects:    flowSubjects(input.Pods),
+			}
 		}
 		result, err := enforcer.ReconcileNativePolicySnapshot(ctx, applyEngine, policies, input)
 		if err == nil && flowReady != nil {
@@ -314,18 +318,22 @@ func runNativeAgentReconciliation(ctx context.Context, dirty <-chan struct{}, st
 		if telemetry.valid {
 			status.recordResolutionTelemetry(telemetry.unresolvedRunningContainers)
 		}
-		status.recordReconciliation(observedPolicies, result, err, reconcileDuration, options.DryRun)
+		if !status.recordReconciliation(ctx, observedPolicies, result, err, reconcileDuration, options.DryRun) {
+			return nil
+		}
+		var classification nativeClassificationReport
+		if result.Apply.Active() {
+			classification = status.recordClassification(telemetry.classificationObservedAt, result.PolicySet, time.Now(), options.DryRun)
+			status.refreshEngineMetrics()
+		}
+		logNativeReconcile(options, operationID, observedPolicies, reconcileDuration, result, telemetry.unresolvedRunningContainers, classification, err, diagnosticState)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			if initial && !errors.Is(err, enforcer.ErrIdentityUncertain) {
-				status.markApplyFailure()
-				logNativeReconcileFailure(options, operationID, observedPolicies, reconcileDuration, result, telemetry.unresolvedRunningContainers, err, true, diagnosticState)
 				return fmt.Errorf("initial native policy reconciliation: %w", err)
 			}
-			status.markApplyFailure()
-			logNativeReconcileFailure(options, operationID, observedPolicies, reconcileDuration, result, telemetry.unresolvedRunningContainers, err, false, diagnosticState)
 			applyRetryDelay = nextNativeAgentRetryDelay(applyRetryDelay)
 			scheduleRetry(applyRetryDelay)
 			return nil
@@ -342,10 +350,6 @@ func runNativeAgentReconciliation(ctx context.Context, dirty <-chan struct{}, st
 			resolutionRetryDelay = 0
 			stopRetry()
 		}
-		status.markApplied(result, options.DryRun)
-		classification := status.recordClassification(telemetry.classificationObservedAt, result.PolicySet, time.Now(), options.DryRun)
-		status.refreshEngineMetrics()
-		logNativeReconcile(options, operationID, observedPolicies, reconcileDuration, result, telemetry.unresolvedRunningContainers, classification, diagnosticState)
 		return nil
 	}
 
@@ -585,10 +589,8 @@ func (s *nativeDiagnosticLogState) logNew(options NativeAgentOptions, operationI
 	}
 }
 
-func logNativeReconcile(options NativeAgentOptions, operationID string, observed int, duration time.Duration, result policy.CompileResult, unresolved int, classification nativeClassificationReport, diagnosticState ...*nativeDiagnosticLogState) {
-	if len(diagnosticState) > 0 && diagnosticState[0] != nil {
-		diagnosticState[0].logNew(options, operationID, result.Rejected, true)
-	}
+func logNativeReconcile(options NativeAgentOptions, operationID string, observed int, duration time.Duration, result enforcer.ReconcileResult, unresolved int, classification nativeClassificationReport, err error, diagnosticState *nativeDiagnosticLogState) {
+	diagnosticState.logNew(options, operationID, result.Rejected, err == nil || result.Apply.Active())
 	accepted := observed - len(result.Rejected)
 	if accepted < 0 {
 		accepted = 0
@@ -610,58 +612,37 @@ func logNativeReconcile(options NativeAgentOptions, operationID string, observed
 		"rules", len(result.PolicySet.Rules),
 		"duration_seconds", duration.Seconds(),
 		"dry_run", options.DryRun,
+		"disposition", result.Apply.Disposition.String(),
 		"new_classifications", classification.count,
 		"max_classification_delay_seconds", classification.maxDelay.Seconds(),
 		"unresolved_running_containers", unresolved,
 	}
-	if len(result.Rejected) == 0 {
-		slog.Default().Info("native policy snapshot applied", attrs...)
-		return
+	if result.Apply.StateKnown {
+		attrs = append(attrs, "policy_epoch", result.Apply.Epoch, "cleanup_pending", result.Apply.CleanupPending)
 	}
-	slog.Default().Warn("native policy snapshot applied with quarantined policies", attrs...)
-}
-
-func logNativeReconcileFailure(options NativeAgentOptions, operationID string, observed int, duration time.Duration, result policy.CompileResult, unresolved int, err error, initial bool, diagnosticState ...*nativeDiagnosticLogState) {
-	if len(diagnosticState) > 0 && diagnosticState[0] != nil {
-		diagnosticState[0].logNew(options, operationID, result.Rejected, false)
-	}
-	message := "native policy reconciliation failed; retaining the last applied candidate"
-	if initial {
-		message = "initial native policy reconciliation failed"
-	}
-	accepted := observed - len(result.Rejected)
-	if accepted < 0 {
-		accepted = 0
-	}
-	quarantined := 0
-	for _, subject := range result.PolicySet.Subjects {
-		if subject.Quarantined != 0 {
-			quarantined++
+	switch {
+	case err != nil:
+		message := "native policy reconciliation failed before publication"
+		if result.Apply.Active() {
+			message = "native policy is active but lifecycle status publication failed"
 		}
+		slog.Default().Warn(message, append(attrs, "error", err)...)
+	case options.DryRun:
+		slog.Default().Info("native policy snapshot validated in dry run", attrs...)
+	case len(result.Rejected) != 0:
+		slog.Default().Warn("native policy snapshot applied with quarantined policies", attrs...)
+	default:
+		slog.Default().Info("native policy snapshot applied", attrs...)
 	}
-	slog.Default().Warn(message,
-		"operation_id", operationID,
-		"node", options.NodeName,
-		"observed_policies", observed,
-		"accepted_policies", accepted,
-		"rejected_policies", len(result.Rejected),
-		"subjects", len(result.PolicySet.Subjects),
-		"quarantined_cgroups", quarantined,
-		"rules", len(result.PolicySet.Rules),
-		"duration_seconds", duration.Seconds(),
-		"dry_run", options.DryRun,
-		"unresolved_running_containers", unresolved,
-		"error", err,
-	)
 }
 
 type nativeDryRunEngine struct{}
 
-func (nativeDryRunEngine) Apply(ctx context.Context, _ enforcer.Candidate) error {
+func (nativeDryRunEngine) Apply(ctx context.Context, _ enforcer.Candidate) (enforcer.ApplyResult, error) {
 	if ctx == nil {
-		return errors.New("dry-run engine context is nil")
+		return enforcer.ApplyResult{}, errors.New("dry-run engine context is nil")
 	}
-	return ctx.Err()
+	return enforcer.ApplyResult{}, ctx.Err()
 }
 
 func (nativeDryRunEngine) Close() error { return nil }

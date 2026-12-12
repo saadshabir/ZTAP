@@ -34,6 +34,8 @@ type nativeAgentHTTP struct {
 	enforcingMetric     prometheus.Gauge
 	networkPolicies     *prometheus.GaugeVec
 	reconciliations     *prometheus.CounterVec
+	dispositions        *prometheus.CounterVec
+	cleanupPending      prometheus.Gauge
 	reconcileDuration   prometheus.Histogram
 	compiledRules       prometheus.Gauge
 	enforcedCgroups     prometheus.Gauge
@@ -88,6 +90,8 @@ func startNativeAgentHTTPWithListener(listen string, supplied net.Listener) (*na
 		enforcingMetric:     prometheus.NewGauge(prometheus.GaugeOpts{Name: "ztap_agent_enforcing", Help: "Whether the native agent has active eBPF enforcement"}),
 		networkPolicies:     prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "ztap_network_policies", Help: "Observed native NetworkPolicies by bounded reconciliation state"}, []string{"state"}),
 		reconciliations:     prometheus.NewCounterVec(prometheus.CounterOpts{Name: "ztap_policy_reconciliations_total", Help: "Native policy reconciliation attempts by result"}, []string{"result"}),
+		dispositions:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "ztap_policy_reconciliation_dispositions_total", Help: "Kernel publication outcomes of live policy reconciliations"}, []string{"disposition"}),
+		cleanupPending:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "ztap_policy_cleanup_pending", Help: "Whether slot or link cleanup remains outstanding"}),
 		reconcileDuration:   prometheus.NewHistogram(prometheus.HistogramOpts{Name: "ztap_policy_reconcile_duration_seconds", Help: "Time spent compiling and applying a native policy snapshot", Buckets: prometheus.DefBuckets}),
 		compiledRules:       prometheus.NewGauge(prometheus.GaugeOpts{Name: "ztap_compiled_rules", Help: "Number of compiled policy rules in the last applied snapshot"}),
 		enforcedCgroups:     prometheus.NewGauge(prometheus.GaugeOpts{Name: "ztap_enforced_cgroups", Help: "Number of subject cgroups in the last applied snapshot"}),
@@ -107,6 +111,11 @@ func startNativeAgentHTTPWithListener(listen string, supplied net.Listener) (*na
 	registry.MustRegister(agent.enforcingMetric)
 	registry.MustRegister(agent.networkPolicies)
 	registry.MustRegister(agent.reconciliations)
+	registry.MustRegister(agent.dispositions)
+	registry.MustRegister(agent.cleanupPending)
+	for _, d := range []enforcer.Disposition{enforcer.NotCommitted, enforcer.Unchanged, enforcer.Committed} {
+		agent.dispositions.WithLabelValues(d.String()).Add(0)
+	}
 	registry.MustRegister(agent.reconcileDuration)
 	registry.MustRegister(agent.compiledRules)
 	registry.MustRegister(agent.enforcedCgroups)
@@ -152,69 +161,77 @@ func startNativeAgentHTTPWithListener(listen string, supplied net.Listener) (*na
 	return agent, nil
 }
 
-func (a *nativeAgentHTTP) markApplied(result policy.CompileResult, dryRun bool) {
+// recordReconciliation separates controller success from kernel publication.
+// An active candidate updates policy gauges even if the lifecycle write failed.
+// A rejected transaction leaves the previous enforcement gauges intact.
+// It returns false if shutdown began before status publication.
+func (a *nativeAgentHTTP) recordReconciliation(ctx context.Context, observed int, result enforcer.ReconcileResult, reconcileErr error, duration time.Duration, dryRun bool) bool {
+	// An older polling sample must not overwrite the returned epoch.
+	a.engineMetricsMu.Lock()
+	defer a.engineMetricsMu.Unlock()
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
-	a.enforcing = !dryRun
-	if a.enforcingMetric != nil {
-		a.enforcingMetric.Set(boolGauge(a.enforcing))
+	// Cancellation can arrive while waiting for an in-flight metrics poll.
+	if ctx.Err() != nil {
+		return false
 	}
-	if dryRun {
-		a.ready = false
-		a.reason = "dry_run"
-		if a.readyMetric != nil {
-			a.readyMetric.Set(0)
-		}
-		return
-	}
-	for _, subject := range result.PolicySet.Subjects {
-		if subject.Quarantined != 0 {
-			a.ready = false
-			a.reason = "quarantined"
-			if a.readyMetric != nil {
-				a.readyMetric.Set(0)
-			}
-			return
-		}
-	}
-	a.ready = true
-	a.reason = "ok"
-	if a.readyMetric != nil {
-		a.readyMetric.Set(1)
-	}
-}
-
-// recordReconciliation publishes bounded snapshot-level metrics. A failed
-// attempt leaves the last applied gauges intact while incrementing its result
-// counter, so a transient Kubernetes or kernel error is observable without
-// erasing the state that remains active in the engine.
-func (a *nativeAgentHTTP) recordReconciliation(observed int, result policy.CompileResult, reconcileErr error, duration time.Duration, dryRun bool) {
-	if a == nil {
-		return
-	}
-	a.stateMu.Lock()
-	defer a.stateMu.Unlock()
 	if a.reconcileDuration != nil {
-		if duration < 0 {
-			duration = 0
-		}
-		a.reconcileDuration.Observe(duration.Seconds())
+		a.reconcileDuration.Observe(max(duration, 0).Seconds())
 	}
-	if reconcileErr != nil {
-		if a.reconciliations != nil {
-			a.reconciliations.WithLabelValues("error").Inc()
-		}
-		return
+	if !dryRun && a.dispositions != nil {
+		a.dispositions.WithLabelValues(result.Apply.Disposition.String()).Inc()
 	}
-	if a.lastReconciliation != nil {
-		a.lastReconciliation.Set(float64(time.Now().Unix()))
+	if result.Apply.StateKnown {
+		a.enforcing = result.Apply.Epoch != 0
+		if a.activePolicyEpoch != nil {
+			a.activePolicyEpoch.Set(float64(result.Apply.Epoch))
+		}
+		if a.cleanupPending != nil {
+			a.cleanupPending.Set(boolGauge(result.Apply.CleanupPending))
+		}
 	}
 	resultLabel := "success"
-	if len(result.Rejected) != 0 {
-		resultLabel = "rejected"
+	if reconcileErr != nil {
+		resultLabel = "error"
+	} else {
+		if a.lastReconciliation != nil {
+			a.lastReconciliation.Set(float64(time.Now().Unix()))
+		}
+		if len(result.Rejected) != 0 {
+			resultLabel = "rejected"
+		}
 	}
 	if a.reconciliations != nil {
 		a.reconciliations.WithLabelValues(resultLabel).Inc()
+	}
+	quarantined := 0
+	for _, subject := range result.PolicySet.Subjects {
+		if subject.Quarantined != 0 {
+			quarantined++
+		}
+	}
+	switch {
+	case reconcileErr != nil && result.Apply.Active():
+		a.reason = "status_error"
+	case reconcileErr != nil:
+		a.reason = "apply_error"
+	case dryRun:
+		a.enforcing = false
+		a.reason = "dry_run"
+	case quarantined > 0:
+		a.reason = "quarantined"
+	default:
+		a.reason = "ok"
+	}
+	a.ready = a.reason == "ok"
+	if a.enforcingMetric != nil {
+		a.enforcingMetric.Set(boolGauge(a.enforcing))
+	}
+	if a.readyMetric != nil {
+		a.readyMetric.Set(boolGauge(a.ready))
+	}
+	if !result.Apply.Active() && (!dryRun || reconcileErr != nil) {
+		return true
 	}
 	if a.networkPolicies != nil && observed >= 0 {
 		accepted := observed - len(result.Rejected)
@@ -236,14 +253,9 @@ func (a *nativeAgentHTTP) recordReconciliation(observed int, result policy.Compi
 		a.enforcedCgroups.Set(float64(enforced))
 	}
 	if a.quarantinedCgroups != nil {
-		quarantined := 0
-		for _, subject := range result.PolicySet.Subjects {
-			if subject.Quarantined != 0 {
-				quarantined++
-			}
-		}
 		a.quarantinedCgroups.Set(float64(quarantined))
 	}
+	return true
 }
 
 func (a *nativeAgentHTTP) recordResolutionTelemetry(unresolved int) {
@@ -354,6 +366,9 @@ func (a *nativeAgentHTTP) refreshEngineMetrics() {
 	if a.activePolicyEpoch != nil {
 		a.activePolicyEpoch.Set(float64(snapshot.ActivePolicyEpoch))
 	}
+	if a.cleanupPending != nil {
+		a.cleanupPending.Set(boolGauge(snapshot.CleanupPending))
+	}
 	if snapshot.ActivePolicyEpoch != 0 {
 		a.enforcing = true
 		if a.enforcingMetric != nil {
@@ -429,16 +444,6 @@ func (a *nativeAgentHTTP) startEngineMetricsPolling(ctx context.Context) func() 
 			<-done
 		})
 	}
-}
-
-func (a *nativeAgentHTTP) markApplyFailure() {
-	a.stateMu.Lock()
-	a.ready = false
-	a.reason = "apply_error"
-	if a.readyMetric != nil {
-		a.readyMetric.Set(0)
-	}
-	a.stateMu.Unlock()
 }
 
 func (a *nativeAgentHTTP) markStopping() {

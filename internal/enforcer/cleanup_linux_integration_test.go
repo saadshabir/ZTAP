@@ -22,7 +22,7 @@ func TestLinuxExplicitCleanupRetriesAndPreservesForeignObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.Apply(context.Background(), Candidate{Policy: restartProofPolicy(id, 1, 1), Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := engine.Apply(context.Background(), Candidate{Policy: restartProofPolicy(id, 1, 1), Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := engine.Close(); err != nil {

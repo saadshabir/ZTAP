@@ -239,6 +239,7 @@ func (e *LinuxEngine) MetricsSnapshot(ctx context.Context) (EngineMetricsSnapsho
 		return EngineMetricsSnapshot{}, err
 	}
 	snapshot.SlotCleanupFailures = e.slotCleanupFailures
+	snapshot.CleanupPending = e.cleanupPending()
 	generation, err := e.store.programGeneration()
 	if err != nil {
 		return EngineMetricsSnapshot{}, err

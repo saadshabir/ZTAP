@@ -41,8 +41,8 @@ func TestFlowReaderDetectsRecoveredAgentEpochOnSamePinnedMap(t *testing.T) {
 	}
 	defer func() { _ = first.Close() }()
 	set := enforcer.Candidate{Policy: policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}}
-	if err := first.Apply(t.Context(), set); err != nil {
-		t.Fatal(err)
+	if got, err := first.Apply(t.Context(), set); err != nil || got != (enforcer.ApplyResult{Disposition: enforcer.Committed, Epoch: 1, StateKnown: true}) {
+		t.Fatalf("first application = %+v, %v", got, err)
 	}
 	statusMap, err := ebpf.LoadPinnedMap(filepath.Join(root, "ztap", "agent_status"), nil)
 	if err != nil {
@@ -70,8 +70,8 @@ func TestFlowReaderDetectsRecoveredAgentEpochOnSamePinnedMap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = replacement.Close() }()
-	if err := replacement.Apply(t.Context(), set); err != nil {
-		t.Fatal(err)
+	if got, err := replacement.Apply(t.Context(), set); err != nil || got != (enforcer.ApplyResult{Disposition: enforcer.Unchanged, Epoch: 1, StateKnown: true}) {
+		t.Fatalf("adoption = %+v, %v", got, err)
 	}
 	after, err := readPinnedAgentStatus(statusMap)
 	if err != nil {

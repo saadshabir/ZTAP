@@ -9,24 +9,33 @@ import (
 	"github.com/saadshabir/ZTAP/internal/policy"
 )
 
+// ReconcileResult keeps proposed policy and diagnostics separate from the
+// kernel outcome. Failures before engine application leave Apply at its zero
+// value. Validation under the engine lock also reports the installed state.
+type ReconcileResult struct {
+	policy.CompileResult
+	Apply ApplyResult
+}
+
 // ReconcileNativePolicySnapshot compiles one caller-provided Kubernetes
 // snapshot and applies its complete policy set through the instance-owned
 // engine. The caller owns snapshot freshness and engine lifecycle.
-func ReconcileNativePolicySnapshot(ctx context.Context, engine Engine, policies []policy.NativeNetworkPolicy, input ResolutionSnapshot) (policy.CompileResult, error) {
+func ReconcileNativePolicySnapshot(ctx context.Context, engine Engine, policies []policy.NativeNetworkPolicy, input ResolutionSnapshot) (ReconcileResult, error) {
 	if ctx == nil {
-		return policy.CompileResult{}, errors.New("policy reconciliation context is nil")
+		return ReconcileResult{}, errors.New("policy reconciliation context is nil")
 	}
 	if engine == nil {
-		return policy.CompileResult{}, errors.New("policy reconciliation engine is nil")
+		return ReconcileResult{}, errors.New("policy reconciliation engine is nil")
 	}
 	if err := ctx.Err(); err != nil {
-		return policy.CompileResult{}, err
+		return ReconcileResult{}, err
 	}
 
-	result, err := policy.CompileNativePolicies(policies, input.ResolutionInput)
+	compiled, err := policy.CompileNativePolicies(policies, input.ResolutionInput)
 	if err != nil {
-		return policy.CompileResult{}, fmt.Errorf("compile native policy snapshot: %w", err)
+		return ReconcileResult{}, fmt.Errorf("compile native policy snapshot: %w", err)
 	}
+	result := ReconcileResult{CompileResult: compiled}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -46,7 +55,8 @@ func ReconcileNativePolicySnapshot(ctx context.Context, engine Engine, policies 
 	if err := candidate.validateOwners(true); err != nil {
 		return result, fmt.Errorf("validate native workload ownership: %w", err)
 	}
-	if err := engine.Apply(ctx, candidate); err != nil {
+	result.Apply, err = engine.Apply(ctx, candidate)
+	if err != nil {
 		return result, fmt.Errorf("apply native policy snapshot: %w", err)
 	}
 	return result, nil

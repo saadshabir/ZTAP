@@ -115,7 +115,7 @@ func TestLinuxEnginePortRangesSurviveReopen(t *testing.T) {
 		t.Fatalf("compile port range: %v, rejected: %+v", err, result.Rejected)
 	}
 	engine := openEngine()
-	if err := engine.Apply(t.Context(), Candidate{Policy: result.PolicySet, Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := engine.Apply(t.Context(), Candidate{Policy: result.PolicySet, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	for _, listener := range listeners {
@@ -131,7 +131,7 @@ func TestLinuxEnginePortRangesSurviveReopen(t *testing.T) {
 
 	engine = openEngine()
 	epoch := engine.active.PolicyEpoch
-	if err := engine.Apply(t.Context(), Candidate{Policy: result.PolicySet, Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := engine.Apply(t.Context(), Candidate{Policy: result.PolicySet, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	if engine.active.PolicyEpoch != epoch {
@@ -239,7 +239,7 @@ func TestRestartEngineOwnerHelper(t *testing.T) {
 	if removing {
 		set.Subjects = append(set.Subjects, policy.Subject{CgroupID: mustCgroupID(t, extra), Isolated: policy.DirectionIngress | policy.DirectionEgress})
 	}
-	if err := engine.Apply(ctx, Candidate{Policy: set, Owners: owners}); err != nil {
+	if _, err := engine.Apply(ctx, Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ready.Write([]byte{'1'}); err != nil {
@@ -257,7 +257,7 @@ func TestRestartEngineOwnerHelper(t *testing.T) {
 		} else {
 			set.Subjects = append(set.Subjects, policy.Subject{CgroupID: mustCgroupID(t, extra), Isolated: policy.DirectionIngress | policy.DirectionEgress})
 		}
-		if err := engine.Apply(ctx, Candidate{Policy: set, Owners: owners}); err != nil {
+		if _, err := engine.Apply(ctx, Candidate{Policy: set, Owners: owners}); err != nil {
 			t.Fatal(err)
 		}
 		t.Fatalf("candidate passed requested checkpoint %s", target)
@@ -439,7 +439,7 @@ func TestLinuxPinnedEnforcementSurvivesOwnerLoss(t *testing.T) {
 			if replacement.active.PolicyEpoch != expectedEpoch || !engineHasConnectionEpoch(replacement, expectedEpoch) {
 				t.Fatal("recovery lost the committed epoch or established replies")
 			}
-			if err := replacement.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup, extra)}); err != nil {
+			if _, err := replacement.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup, extra)}); err != nil {
 				t.Fatal(err)
 			}
 			if replacement.active.PolicyEpoch != expectedEpoch {

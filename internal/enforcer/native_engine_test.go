@@ -15,13 +15,14 @@ type recordingNativeEngine struct {
 	applyCalls int
 	applied    policy.PolicySet
 	owners     map[uint64]WorkloadIdentity
+	result     ApplyResult
 	err        error
 }
 
-func (e *recordingNativeEngine) Apply(_ context.Context, candidate Candidate) error {
+func (e *recordingNativeEngine) Apply(_ context.Context, candidate Candidate) (ApplyResult, error) {
 	e.applyCalls++
 	e.applied, e.owners = candidate.Policy, candidate.Owners
-	return e.err
+	return e.result, e.err
 }
 
 func (*recordingNativeEngine) Close() error { return nil }
@@ -106,12 +107,20 @@ func TestReconcileNativePolicySnapshotReturnsCandidateWhenApplyFails(t *testing.
 		},
 	}
 
-	result, err := ReconcileNativePolicySnapshot(context.Background(), engine, []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}, input)
-	if !errors.Is(err, applyErr) {
-		t.Fatalf("error = %v, want wrapped engine failure", err)
-	}
-	if len(result.PolicySet.Subjects) != 1 || engine.applyCalls != 1 {
-		t.Fatalf("result = %#v, Apply calls = %d; want compiled candidate and one Apply", result, engine.applyCalls)
+	for _, outcome := range []ApplyResult{
+		{Disposition: NotCommitted, Epoch: 7, StateKnown: true, CleanupPending: true},
+		{Disposition: Committed, Epoch: 8, StateKnown: true, CleanupPending: true},
+		{Disposition: Unchanged, Epoch: 8, StateKnown: true},
+	} {
+		engine.result = outcome
+		engine.applyCalls = 0
+		result, err := ReconcileNativePolicySnapshot(t.Context(), engine, []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}, input)
+		if !errors.Is(err, applyErr) || result.Apply != outcome {
+			t.Fatalf("application = %+v, %v, want %+v with wrapped engine failure", result.Apply, err, outcome)
+		}
+		if len(result.PolicySet.Subjects) != 1 || engine.applyCalls != 1 {
+			t.Fatalf("result = %#v, Apply calls = %d; want compiled candidate and one Apply", result, engine.applyCalls)
+		}
 	}
 }
 
