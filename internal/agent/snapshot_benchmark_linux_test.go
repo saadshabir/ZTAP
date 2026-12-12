@@ -107,7 +107,7 @@ func BenchmarkNativeSnapshotReconciliation(b *testing.B) {
 			resolver := node.NewResolver(root)
 			ctx := context.Background()
 			reconcile := func() {
-				policies, input, _, err := nativePolicySnapshot("node-a", networkinglisters.NewNetworkPolicyLister(indexers[0]), corelisters.NewPodLister(indexers[1]), corelisters.NewNamespaceLister(indexers[2]), corelisters.NewNodeLister(indexers[3]), resolver)
+				policies, input, _, err := nativePolicySnapshot("node-a", snapshotListers{policies: networkinglisters.NewNetworkPolicyLister(indexers[0]), pods: corelisters.NewPodLister(indexers[1]), namespaces: corelisters.NewNamespaceLister(indexers[2]), nodes: corelisters.NewNodeLister(indexers[3])}, resolver)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -155,7 +155,7 @@ func BenchmarkNativeInformerStartup(b *testing.B) {
 			&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
 			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}},
 		)
-		informers := newNativeAgentInformers(client, "node-a")
+		informers := newNativeAgentInformers(client, "node-a").all()
 		dirty := make(chan struct{}, 1)
 		checkers := make([]cache.DoneChecker, 0, len(informers))
 		for _, informer := range informers {

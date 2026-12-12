@@ -189,7 +189,7 @@ func TestNativePolicySnapshotConvergesAcrossPolicyPodNamespaceAndNodeChanges(t *
 	}
 
 	reconcile := func() policy.PolicySet {
-		policies, input, _, err := nativePolicySnapshot("node-a", policyLister, podLister, namespaceLister, nodeLister, resolver)
+		policies, input, _, err := nativePolicySnapshot("node-a", snapshotListers{policies: policyLister, pods: podLister, namespaces: namespaceLister, nodes: nodeLister}, resolver)
 		if err != nil {
 			t.Fatalf("nativePolicySnapshot: %v", err)
 		}
@@ -252,7 +252,7 @@ func TestNativePolicySnapshotConvergesAcrossPolicyPodNamespaceAndNodeChanges(t *
 	if len(set.Subjects) != 1 || len(set.Rules) != 1 {
 		t.Fatalf("restored snapshot produced subjects=%#v rules=%#v, want restored policy", set.Subjects, set.Rules)
 	}
-	policies, input, _, err := nativePolicySnapshot("node-a", policyLister, podLister, namespaceLister, nodeLister, resolver)
+	policies, input, _, err := nativePolicySnapshot("node-a", snapshotListers{policies: policyLister, pods: podLister, namespaces: namespaceLister, nodes: nodeLister}, resolver)
 	if err != nil {
 		t.Fatalf("snapshot after node update: %v", err)
 	}
@@ -381,7 +381,7 @@ func TestNativePolicySnapshotCorrectsAndDeletesRejectedPolicyWithoutRestart(t *t
 	status := &nativeAgentHTTP{reason: "starting"}
 	reconcile := func() enforcer.ReconcileResult {
 		t.Helper()
-		policies, input, telemetry, err := nativePolicySnapshot("node-a", policyLister, podLister, namespaceLister, nodeLister, resolver)
+		policies, input, telemetry, err := nativePolicySnapshot("node-a", snapshotListers{policies: policyLister, pods: podLister, namespaces: namespaceLister, nodes: nodeLister}, resolver)
 		if err != nil {
 			t.Fatalf("nativePolicySnapshot: %v", err)
 		}
@@ -596,7 +596,7 @@ func TestNativeAgentRelistReconcilesUpdatedPodSnapshot(t *testing.T) {
 	reconcile := func() policy.PolicySet {
 		t.Helper()
 		podLister := corelisters.NewPodLister(podInformer.GetIndexer())
-		policies, input, _, err := nativePolicySnapshot("node-a", policyLister, podLister, namespaceLister, nodeLister, resolver)
+		policies, input, _, err := nativePolicySnapshot("node-a", snapshotListers{policies: policyLister, pods: podLister, namespaces: namespaceLister, nodes: nodeLister}, resolver)
 		if err != nil {
 			t.Fatalf("nativePolicySnapshot: %v", err)
 		}
@@ -785,14 +785,7 @@ func TestNativeAgentPolicyInformerConvergesAddUpdateDeleteRelist(t *testing.T) {
 	}
 	reconcile := func() policy.PolicySet {
 		t.Helper()
-		policies, input, _, err := nativePolicySnapshot(
-			"node-a",
-			networkinglisters.NewNetworkPolicyLister(policyIndexer),
-			podLister,
-			namespaceLister,
-			nodeLister,
-			resolver,
-		)
+		policies, input, _, err := nativePolicySnapshot("node-a", snapshotListers{policies: networkinglisters.NewNetworkPolicyLister(policyIndexer), pods: podLister, namespaces: namespaceLister, nodes: nodeLister}, resolver)
 		if err != nil {
 			t.Fatalf("nativePolicySnapshot: %v", err)
 		}
@@ -1182,7 +1175,7 @@ func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
 	}
 	// Recheck the annotations even on a cache hit for the same API UID.
 	pod.Annotations[node.StaticPodConfigSource] = "api"
-	if got := build().Pods[0]; len(got.CgroupIDs) != 0 || got.CgroupResolutionFailure != policy.CgroupResolutionFailureNotFound {
+	if got := build().Pods[0]; len(got.CgroupIDs) != 0 || got.CgroupResolutionFailure != policy.CgroupResolutionFailureInvalidIdentity {
 		t.Fatalf("inconsistent mirror reused cached identity: %+v", got)
 	}
 	pod.Annotations[node.StaticPodConfigSource] = source

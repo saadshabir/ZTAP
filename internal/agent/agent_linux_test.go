@@ -89,7 +89,7 @@ func TestNativeNetworkPolicyFromKubePreservesSupportedFields(t *testing.T) {
 }
 
 func TestNativePolicySnapshotRejectsNilResolver(t *testing.T) {
-	_, _, _, err := nativePolicySnapshot("node-a", nil, nil, nil, nil, nil)
+	_, _, _, err := nativePolicySnapshot("node-a", snapshotListers{policies: nil, pods: nil, namespaces: nil, nodes: nil}, nil)
 	if err == nil || !strings.Contains(err.Error(), "resolver is required") {
 		t.Fatalf("nil resolver error = %v, want resolver validation", err)
 	}

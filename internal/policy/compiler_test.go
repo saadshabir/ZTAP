@@ -300,6 +300,7 @@ func TestCompileNativePoliciesRejectsSelectedCgroupResolutionFailure(t *testing.
 	for name, failure := range map[string]CgroupResolutionFailure{
 		"not found":           CgroupResolutionFailureNotFound,
 		"unsupported runtime": CgroupResolutionFailureUnsupportedRuntime,
+		"invalid identity":    CgroupResolutionFailureInvalidIdentity,
 	} {
 		t.Run(name, func(t *testing.T) {
 			input := basicResolutionInput(ResolvedPod{
@@ -320,6 +321,9 @@ func TestCompileNativePoliciesRejectsSelectedCgroupResolutionFailure(t *testing.
 			}
 			if resolutionErr.Field != `pods["default/api"].cgroupIDs` {
 				t.Fatalf("resolution error field = %q", resolutionErr.Field)
+			}
+			if resolutionErr.Transient != (failure == CgroupResolutionFailureNotFound) {
+				t.Fatalf("unexpected resolution classification: %+v", resolutionErr)
 			}
 		})
 	}

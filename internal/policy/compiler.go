@@ -81,6 +81,7 @@ const (
 	CgroupResolutionFailureNone CgroupResolutionFailure = iota
 	CgroupResolutionFailureNotFound
 	CgroupResolutionFailureUnsupportedRuntime
+	CgroupResolutionFailureInvalidIdentity
 )
 
 // ResolvedPod contains point-in-time pod facts for policy and flow attribution. Pods
@@ -143,8 +144,10 @@ func (e CapacityError) Error() string {
 
 // ResolutionError reports malformed or ambiguous immutable input.
 type ResolutionError struct {
-	Field   string
-	Message string
+	// Transient means a running container scope may appear without an API change.
+	Transient bool
+	Field     string
+	Message   string
 }
 
 func (e ResolutionError) Error() string {
@@ -355,7 +358,7 @@ func normalizeResolutionInput(input ResolutionInput) (ResolutionInput, map[strin
 		}
 		pod.PodIPs = sortUniqueAddrs(pod.PodIPs)
 		pod.CgroupIDs = uniqueSortedUint64(pod.CgroupIDs)
-		if pod.CgroupResolutionFailure > CgroupResolutionFailureUnsupportedRuntime {
+		if pod.CgroupResolutionFailure > CgroupResolutionFailureInvalidIdentity {
 			return ResolutionInput{}, nil, ResolutionError{
 				Field:   fmt.Sprintf("pods[%q].cgroupResolutionFailure", key),
 				Message: "has an unknown value",
@@ -457,8 +460,10 @@ func (s *compileState) addSelectedSubjects(pods []*ResolvedPod, isolated, quaran
 	for _, pod := range pods {
 		switch pod.CgroupResolutionFailure {
 		case CgroupResolutionFailureNone:
+		case CgroupResolutionFailureInvalidIdentity:
+			return ResolutionError{Field: fmt.Sprintf("pods[%q].cgroupIDs", podKey(*pod)), Message: "contains an invalid workload identity or inaccessible cgroup path"}
 		case CgroupResolutionFailureNotFound:
-			return ResolutionError{
+			return ResolutionError{Transient: true,
 				Field:   fmt.Sprintf("pods[%q].cgroupIDs", podKey(*pod)),
 				Message: "contains a running container whose cgroup could not be resolved",
 			}

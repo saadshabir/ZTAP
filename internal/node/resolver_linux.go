@@ -193,7 +193,7 @@ func findContainerCgroupPath(cgroupRoot string, key cgroupCacheKey) (string, err
 		{prefix: []string{"kubepods.slice"}, qosPrefix: "kubepods"},
 		{prefix: []string{"kubelet.slice", "kubelet-kubepods.slice"}, qosPrefix: "kubelet-kubepods"},
 	}
-	var lastErr error
+	var lastErr, pathErr error
 	for _, layout := range layouts {
 		var podSlice []string
 		switch key.qos {
@@ -211,18 +211,27 @@ func findContainerCgroupPath(cgroupRoot string, key cgroupCacheKey) (string, err
 				return "", err
 			}
 			lastErr = err
+			if !errors.Is(err, os.ErrNotExist) {
+				pathErr = err
+			}
 			continue
 		}
 		info, err := os.Stat(path)
 		if err != nil {
 			lastErr = err
+			if !errors.Is(err, os.ErrNotExist) {
+				pathErr = err
+			}
 			continue
 		}
 		if !info.IsDir() {
-			lastErr = errors.New("containerd systemd cgroup is not a directory")
+			pathErr = errors.New("containerd systemd cgroup is not a directory")
 			continue
 		}
 		return path, nil
+	}
+	if pathErr != nil {
+		lastErr = pathErr
 	}
 	return "", fmt.Errorf("locate exact containerd systemd cgroup: %w", lastErr)
 }
@@ -255,7 +264,7 @@ func (r *Resolver) resolvePodCgroupsCached(pod *corev1.Pod, observedAt time.Time
 	}
 	runtimeUID, err := podRuntimeUID(pod)
 	if err != nil {
-		return nil, policy.CgroupResolutionFailureNotFound, nil
+		return nil, policy.CgroupResolutionFailureInvalidIdentity, nil
 	}
 	cgroups := make([]enforcer.WorkloadIdentity, 0, len(containerIDs))
 	qos := pod.Status.QOSClass
@@ -273,7 +282,9 @@ func (r *Resolver) resolvePodCgroupsCached(pod *corev1.Pod, observedAt time.Time
 			return nil, failure, err
 		}
 		if err != nil {
-			if failure == policy.CgroupResolutionFailureNone {
+			if !errors.Is(err, os.ErrNotExist) {
+				failure = policy.CgroupResolutionFailureInvalidIdentity
+			} else if failure == policy.CgroupResolutionFailureNone {
 				failure = policy.CgroupResolutionFailureNotFound
 			}
 			continue
