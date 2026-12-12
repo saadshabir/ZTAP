@@ -10,12 +10,12 @@ each failure. Record any intentional change to these observations separately.
 
 | State | Authority and lifetime |
 | --- | --- |
-| Desired policy and workload facts | Kubernetes supplies NetworkPolicies, Pods, Namespaces and the local Node. [Informers](../internal/cli/native_agent_linux.go) supply a synchronized local view. Separate cache reads can span resource versions. Events request a full reconciliation. |
-| Bootstrap | [Node initializer](../internal/cli/node_init_linux.go) writes the last verified record in the shared run directory. The agent authenticates its own cgroup at startup. |
-| Resolved workloads | The [resolver](../internal/cli/k8s_policy_snapshot_linux.go) returns compiler facts and a fresh map of complete runtime identities from one pass. Only the reconciliation loop uses the lookup cache. Later resolutions cannot change earlier snapshots. |
+| Desired policy and workload facts | Kubernetes supplies NetworkPolicies, Pods, Namespaces and the local Node. [Informers](../internal/agent/agent_linux.go) supply a synchronized local view. Separate cache reads can span resource versions. Events request a full reconciliation. |
+| Bootstrap | [Node initializer](../internal/node/bootstrap_linux.go) writes the last verified record in the shared run directory. The agent authenticates its own cgroup at startup. |
+| Resolved workloads | The [resolver](../internal/node/resolution_linux.go) returns compiler facts and a fresh map of complete runtime identities from one pass. Only the reconciliation loop uses the lookup cache. Later resolutions cannot change earlier snapshots. |
 | Proposed enforcement | The [compiler](../internal/policy/compiler.go) owns subject isolation, quarantine, IPs, rules and diagnostics. [Reconciliation](../internal/enforcer/native_engine.go) adds classifications and passes the policy and owners together as one [candidate](../internal/enforcer/engine.go). Diagnostics stay with the agent. |
 | Committed enforcement | The pinned active configuration selects the slot and policy epoch read by the packet programs. [Linux persistence](../internal/enforcer/persistence_linux.go) verifies durable ownership, maps, programs and links. The [engine core](../internal/enforcer/engine_core.go) serializes changes and caches the normalized committed set. |
-| Observations | The agent owns readiness, diagnostics and retry timers. [Flow attribution](../internal/cli/flow_attribution_linux.go) associates Pod metadata with epochs around the flip. A log, metric or returned candidate alone cannot establish a commit. |
+| Observations | The agent owns readiness, diagnostics and retry timers. [Flow attribution](../internal/agent/flow_attribution_linux.go) associates Pod metadata with epochs around the flip. A log, metric or returned candidate alone cannot establish a commit. |
 
 ## Node coverage and bootstrap
 
@@ -151,9 +151,9 @@ exercise actual kernel objects and cluster continuity separately.
 
 | Boundary | Characterization tests |
 | --- | --- |
-| Candidate equivalence, ownership conflicts and dry-run capacity | [Normalized slots and identities](../internal/enforcer/native_engine_test.go), [container replacement](../internal/cli/workload_index_linux_test.go), [agent loop and limits](../internal/cli/native_agent_linux_test.go) |
-| Incomplete and recovered identities | [Running status](../internal/cli/recovered_identity_linux_test.go), [live owners and replacement](../internal/enforcer/recovered_subject_linux_integration_test.go) |
+| Candidate equivalence, ownership conflicts and dry-run capacity | [Normalized slots and identities](../internal/enforcer/native_engine_test.go), [container replacement](../internal/node/workload_index_linux_test.go), [agent loop and limits](../internal/agent/agent_linux_test.go) |
+| Incomplete and recovered identities | [Running status](../internal/node/recovered_identity_linux_test.go), [live owners and replacement](../internal/enforcer/recovered_subject_linux_integration_test.go) |
 | Identical and classification-only sets, interrupted slots, flip and lifecycle failures | [Recovered engine](../internal/enforcer/recovery_test.go), [transaction ordering](../internal/enforcer/engine_core_test.go) |
-| Publication, flow identity and operator-visible state | [Kernel decisions after status failure](../internal/enforcer/engine_linux_integration_test.go), [attribution barrier](../internal/cli/flow_attribution_linux_test.go), [readiness and metrics](../internal/cli/native_agent_linux_test.go) |
+| Publication, flow identity and operator-visible state | [Kernel decisions after status failure](../internal/enforcer/engine_linux_integration_test.go), [attribution barrier](../internal/agent/flow_attribution_linux_test.go), [readiness and metrics](../internal/agent/agent_linux_test.go) |
 | Guarded versus unguarded candidates and interrupted upgrades | [Guard precondition](../internal/enforcer/engine_linux_test.go), [privileged checkpoint recovery](../internal/enforcer/guard_linux_integration_test.go) |
 | Accepted and rejected policies, quarantine and capacity | [Offline inputs](../internal/policy/native_test.go), [compiler](../internal/policy/compiler_test.go) |

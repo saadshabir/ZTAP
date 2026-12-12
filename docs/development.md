@@ -9,8 +9,8 @@ Go `1.26.12` or a compatible newer toolchain with current security patches is
 required. Linux is required for privileged eBPF and Kubernetes acceptance
 tests; a non-Linux checkout is suitable for the non-privileged unit tests.
 
-The privileged Linux integration gate vet-checks and executes both the
-enforcer and CLI integration-tagged package trees, including the native
+The privileged Linux integration gate vet-checks and executes the
+enforcer, agent, node and CLI integration-tagged package trees, including the native
 agent, flow-reader, cgroup-path, and evidence-writer support tests. The
 Kubernetes acceptance gate runs separately in a disposable kind cluster.
 
@@ -23,7 +23,9 @@ repository-local tool/cache paths; Trivy is pinned and run by CI.
 
 ```text
 cmd/ztap/                 process entry point
-internal/cli/             Cobra commands, Kubernetes reconciliation, cgroup resolution, flow output
+internal/cli/             Cobra commands, signal handling and output formatting
+internal/agent/           informer caches, reconciliation, status and agent flow delivery
+internal/node/            node bootstrap, locks, preflight, runtime and cgroup resolution
 internal/policy/          native NetworkPolicy validation and compilation
 internal/enforcer/        Linux eBPF enforcement, recovery, cleanup and generated bindings
 internal/flow/            ring-buffer reader, event decoding, filtering and distribution

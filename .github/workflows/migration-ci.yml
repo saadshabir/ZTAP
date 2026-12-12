@@ -192,10 +192,10 @@ jobs:
         run: go mod download
 
       - name: Compile Linux integration-tag tests
-        run: go test -run '^$' -timeout=60s -tags=integration ./internal/enforcer/... ./internal/cli/...
+        run: go test -run '^$' -timeout=60s -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/...
 
       - name: Vet Linux integration-tag packages
-        run: go vet -tags=integration ./internal/enforcer/... ./internal/cli/...
+        run: go vet -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/...
 
   dependency-review:
     name: Dependency Review
@@ -316,7 +316,7 @@ jobs:
             sudo mount -t bpf bpffs /sys/fs/bpf
           fi
           printf 'restart_safe_kernel=%s\n' "$(uname -r)" | tee ebpf-engine-tests.txt
-          sudo --preserve-env=PATH,HOME,GOFLAGS,GOMODCACHE,GOCACHE go test -race -count=1 -tags integration -timeout=10m -v ./internal/enforcer/... ./internal/cli/... 2>&1 | tee -a ebpf-engine-tests.txt
+          sudo --preserve-env=PATH,HOME,GOFLAGS,GOMODCACHE,GOCACHE go test -race -count=1 -tags integration -timeout=10m -v ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... 2>&1 | tee -a ebpf-engine-tests.txt
           printf '%s\n' 'restart_safe_persistence_gate=passed' 'inherited_guard_feasibility_gate=passed' 'new_workload_guard_kernel_gate=passed' 'ebpf_engine_runtime_gate=passed' >> ebpf-engine-tests.txt
 
       - name: Upload privileged eBPF evidence

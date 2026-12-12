@@ -1,6 +1,9 @@
 package cli
 
-import "github.com/spf13/cobra"
+import (
+	"github.com/saadshabir/ZTAP/internal/node"
+	"github.com/spf13/cobra"
+)
 
 func newBootGuardCmd() *cobra.Command {
 	var cgroupRoot, bpffsRoot, runDir, kubeletUnit string
@@ -10,13 +13,13 @@ func newBootGuardCmd() *cobra.Command {
 		Short: "Install the node guard before Kubernetes workload startup",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := verifyBootGuardKubelet(cmd.Context(), kubeletUnit); err != nil {
+			if err := node.VerifyBootGuardKubelet(cmd.Context(), kubeletUnit); err != nil {
 				return err
 			}
 			if checkKubelet {
 				return nil
 			}
-			return installNodeBootGuard(cmd.Context(), cgroupRoot, bpffsRoot, runDir)
+			return node.InstallBootGuard(cmd.Context(), cgroupRoot, bpffsRoot, runDir)
 		},
 	}
 	cmd.Flags().StringVar(&cgroupRoot, "cgroup-root", "/sys/fs/cgroup", "Mounted cgroup v2 root")

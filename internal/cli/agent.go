@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/saadshabir/ZTAP/internal/agent"
 	"github.com/saadshabir/ZTAP/internal/telemetry"
 	"github.com/spf13/cobra"
 	"k8s.io/client-go/rest"
@@ -65,14 +66,15 @@ func newAgentCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load kubernetes config: %w", err)
 			}
-			clientset, err := newNativeKubernetesClient(config)
+			clientset, err := agent.NewClient(config)
 			if err != nil {
 				return fmt.Errorf("create kubernetes client: %w", err)
 			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return runNativeKubernetesAgent(ctx, clientset, NativeAgentOptions{
+			return agent.Run(ctx, clientset, agent.Options{
+				Version:               BuildVersion,
 				NodeName:              nodeName,
 				CgroupRoot:            cgroupRoot,
 				BPFFSRoot:             bpffsRoot,

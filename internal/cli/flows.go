@@ -14,8 +14,9 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/saadshabir/ZTAP/internal/agent"
 	"github.com/saadshabir/ZTAP/internal/flow"
-
+	"github.com/saadshabir/ZTAP/internal/node"
 	"github.com/spf13/cobra"
 )
 
@@ -96,15 +97,15 @@ func streamFlows(parent context.Context, filter flow.FlowFilter, output, runDir,
 	}
 	ctx, stop := signal.NotifyContext(parent, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if stream, err := openAgentFlowSocket(ctx, runDir); err != nil {
+	if stream, err := agent.OpenFlowSocket(ctx, runDir); err != nil {
 		return err
 	} else if stream != nil {
 		return streamAgentFlows(ctx, stream, filter, output)
 	}
-	unlock, err := acquireFlowReaderLock(runDir)
+	unlock, err := node.AcquireFlowReaderLock(runDir)
 	if err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			if stream, socketErr := openAgentFlowSocket(ctx, runDir); socketErr != nil {
+			if stream, socketErr := agent.OpenFlowSocket(ctx, runDir); socketErr != nil {
 				return socketErr
 			} else if stream != nil {
 				return streamAgentFlows(ctx, stream, filter, output)
@@ -121,7 +122,7 @@ func streamFlows(parent context.Context, filter flow.FlowFilter, output, runDir,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	reader, err := openStreamingFlowReader(bpffsRoot)
+	reader, err := agent.OpenPinnedFlowReader(bpffsRoot)
 	if err != nil {
 		return fmt.Errorf("open live flow stream: %w", err)
 	}
@@ -154,12 +155,6 @@ func streamFlows(parent context.Context, filter flow.FlowFilter, output, runDir,
 	}
 }
 
-type agentFlowMessage struct {
-	Ready bool            `json:"ready,omitempty"`
-	Event *flow.FlowEvent `json:"event,omitempty"`
-	Error string          `json:"error,omitempty"`
-}
-
 func streamAgentFlows(ctx context.Context, stream io.ReadCloser, filter flow.FlowFilter, output string) error {
 	defer func() { _ = stream.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
@@ -167,7 +162,7 @@ func streamAgentFlows(ctx context.Context, stream io.ReadCloser, filter flow.Flo
 	decoder := json.NewDecoder(stream)
 	ready := false
 	for {
-		var message agentFlowMessage
+		var message agent.FlowMessage
 		if err := decoder.Decode(&message); err != nil {
 			if ctx.Err() != nil {
 				return nil
