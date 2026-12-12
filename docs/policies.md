@@ -20,11 +20,15 @@ subset, with explicit rejection of unsupported native features.
   Oversized files and stdin streams fail with exit code 2 before YAML decoding.
 - `podSelector` selects subjects in the policy namespace.
 - `namespaceSelector` and `podSelector` select peer Pods.
-- `ipBlock` selects IPv4 addresses; `except` ranges are supported.
+- `ipBlock` selects IPv4 addresses. Each `except` range must fall inside
+  `cidr` and have a longer prefix. Offline validation now rejects an equal
+  prefix, even when masking host bits makes the two ranges identical.
 - Empty subject selectors select every Pod in the policy namespace.
 - `Ingress` and `Egress` isolation are independent.
 - Omitted `policyTypes` follows Kubernetes defaulting: ingress is selected,
-  and egress is selected when egress rules are present.
+  and egress is selected when egress rules are present. Offline validation
+  deliberately rejects an explicit `policyTypes: []`. Omit the field to use
+  defaulting.
 - Policies combine additively. Empty directional rule lists implement
   default-deny for that direction.
 - TCP and UDP rules use numeric destination ports, named destination ports,

@@ -694,16 +694,16 @@ func BenchmarkLoadExample(b *testing.B) {
 	}
 }
 
-// Characterize the offline boundary before changing equal-prefix handling.
 func TestOfflineIPBlockExclusionBoundary(t *testing.T) {
 	for _, tc := range []struct {
-		except               string
-		wantError, wantEmpty bool
+		except    string
+		wantError bool
 	}{
-		{"10.0.0.0/9", false, false},
-		{"10.0.0.0/8", false, true},
-		{"10.0.0.0/7", true, false},
-		{"11.0.0.0/8", true, false},
+		{"10.0.0.0/9", false},
+		{"10.0.0.0/8", true},
+		{"10.1.2.3/8", true},
+		{"10.0.0.0/7", true},
+		{"11.0.0.0/8", true},
 	} {
 		t.Run(tc.except, func(t *testing.T) {
 			input := strings.Replace(validNativePolicyYAML, "10.1.0.0/16", tc.except, 1)
@@ -712,11 +712,14 @@ func TestOfflineIPBlockExclusionBoundary(t *testing.T) {
 				t.Fatalf("offline validation = %v, want error %t", err, tc.wantError)
 			}
 			if err != nil {
+				if !strings.Contains(err.Error(), "spec.ingress[0].from[1].ipBlock") || !strings.Contains(err.Error(), "except[0]") {
+					t.Fatalf("missing exclusion location: %v", err)
+				}
 				return
 			}
 			block := policies[0].Spec.Ingress[0].From[1].IPBlock
 			prefixes, err := ExpandNativeIPBlock(*block)
-			if err != nil || (len(prefixes) == 0) != tc.wantEmpty {
+			if err != nil || len(prefixes) != 1 || prefixes[0].String() != "10.128.0.0/9" {
 				t.Fatalf("expanded prefixes = %v, err = %v", prefixes, err)
 			}
 		})

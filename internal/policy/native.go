@@ -1067,11 +1067,8 @@ func ExpandNativeIPBlock(block NativeIPBlock) ([]netip.Prefix, error) {
 		if !except.Addr().Is4() {
 			return nil, fmt.Errorf("except[%d] must be IPv4", i)
 		}
-		if !prefixContainsPrefix(base, except) {
-			return nil, fmt.Errorf("except[%d] must be within cidr", i)
-		}
-		if except.Bits() < base.Bits() {
-			return nil, fmt.Errorf("except[%d] must be within cidr", i)
+		if except.Bits() <= base.Bits() || !base.Contains(except.Addr()) {
+			return nil, fmt.Errorf("except[%d] must be within cidr and have a longer prefix", i)
 		}
 		start, end := nativePrefixRange(except)
 		excluded = append(excluded, addressRange{start: start, end: end})
@@ -1122,10 +1119,6 @@ func ExpandNativeIPBlock(block NativeIPBlock) ([]netip.Prefix, error) {
 		return prefixes[i].Addr().Less(prefixes[j].Addr())
 	})
 	return prefixes, nil
-}
-
-func prefixContainsPrefix(container, candidate netip.Prefix) bool {
-	return container.Bits() <= candidate.Bits() && container.Contains(candidate.Addr())
 }
 
 func nativePrefixRange(prefix netip.Prefix) (uint64, uint64) {
