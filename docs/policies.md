@@ -5,10 +5,10 @@ objects. The node agent watches the cluster, resolves selectors and local
 container cgroups, then replaces the node-local eBPF policy snapshot
 atomically.
 
-The tested cluster profile is Kubernetes `1.36.4`. The current checkout uses
-`k8s.io/* v0.37.1` client libraries; that dependency version does not establish
-support for another cluster version. ZTAP implements a deliberate IPv4-only
-subset, with explicit rejection of unsupported native features.
+The tested cluster profile is Kubernetes `1.36.4`. The Kubernetes client
+versions in [go.mod](../go.mod) do not establish support for another cluster
+version. ZTAP implements an IPv4-only subset and explicitly rejects
+unsupported native features.
 
 ## Accepted input
 

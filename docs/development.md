@@ -23,16 +23,19 @@ repository-local tool/cache paths; Trivy is pinned and run by CI.
 
 ```text
 cmd/ztap/                 process entry point
-internal/cli/             Cobra commands and user-facing I/O
+internal/cli/             Cobra commands, Kubernetes reconciliation, cgroup resolution, flow output
 internal/policy/          native NetworkPolicy validation and compilation
-internal/enforcer/        Linux eBPF engine and generated bindings
-internal/flow/            pinned flow-map decoding and output
+internal/enforcer/        Linux eBPF enforcement, recovery, cleanup and generated bindings
+internal/flow/            ring-buffer reader, event decoding, filtering and distribution
+internal/telemetry/       OTLP flow log export
+internal/restartproof/    shared restart continuity test harness and evidence checks
 deployments/kubernetes/   admission guard, capability-only DaemonSet, manifest tests
 examples/native/          validator fixtures
 bpf/                      retained eBPF C source
 tools/bpfgen/             source-only binding generator
 tools/churnprobe/         sequenced TCP checks for multi-node churn
-tools/phase5probe/        measurement environment recorder
+tools/phase5probe/        measurement environment and continuity probes
+tools/restartinspect/     kernel evidence for restart verification
 tools/phase5verify/       retained performance and hosted-evidence verifier
 ```
 
