@@ -151,32 +151,7 @@ func TestOpenValidatedCgroupRejectsTargetEscapingRoot(t *testing.T) {
 	}
 }
 
-func TestRemoveStalePinsRemovesOnlyOwnedMaps(t *testing.T) {
-	root := t.TempDir()
-	pinDir := filepath.Join(root, "ztap")
-	if err := os.Mkdir(pinDir, 0o750); err != nil {
-		t.Fatalf("create pin directory: %v", err)
-	}
-	for _, name := range []string{"flow_events", "agent_status", "unrelated"} {
-		if err := os.WriteFile(filepath.Join(pinDir, name), []byte("pin"), 0o600); err != nil {
-			t.Fatalf("create %s pin: %v", name, err)
-		}
-	}
-
-	if err := RemoveStalePins(root); err != nil {
-		t.Fatalf("RemoveStalePins: %v", err)
-	}
-	for _, name := range []string{"flow_events", "agent_status"} {
-		if _, err := os.Stat(filepath.Join(pinDir, name)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("owned pin %q remains: %v", name, err)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(pinDir, "unrelated")); err != nil {
-		t.Fatalf("unrelated pin was removed: %v", err)
-	}
-}
-
-func TestRemoveStalePinsRejectsOwnedDirectory(t *testing.T) {
+func TestRemoveOwnedEnginePinAtRejectsDirectory(t *testing.T) {
 	root := t.TempDir()
 	pinDir := filepath.Join(root, "ztap")
 	if err := os.Mkdir(pinDir, 0o750); err != nil {
@@ -191,31 +166,17 @@ func TestRemoveStalePinsRejectsOwnedDirectory(t *testing.T) {
 		t.Fatalf("create directory sentinel: %v", err)
 	}
 
-	err := RemoveStalePins(root)
+	dir, err := os.Open(pinDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+	err = removeOwnedEnginePinAt(int(dir.Fd()), engineFlowEventsPinName)
 	if err == nil || !strings.Contains(err.Error(), "path is a directory") {
-		t.Fatalf("RemoveStalePins error = %v, want directory rejection", err)
+		t.Fatalf("removeOwnedEnginePinAt error = %v, want directory rejection", err)
 	}
 	if _, statErr := os.Stat(sentinel); statErr != nil {
 		t.Fatalf("owned-name directory contents were removed: %v", statErr)
-	}
-}
-
-func TestRemoveStalePinsRejectsSymlinkedDirectory(t *testing.T) {
-	root := t.TempDir()
-	target := t.TempDir()
-	if err := os.WriteFile(filepath.Join(target, engineFlowEventsPinName), []byte("preserve"), 0o600); err != nil {
-		t.Fatalf("create redirected pin: %v", err)
-	}
-	if err := os.Symlink(target, filepath.Join(root, "ztap")); err != nil {
-		t.Fatalf("create pin-directory symlink: %v", err)
-	}
-
-	err := RemoveStalePins(root)
-	if err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("RemoveStalePins error = %v, want symlink rejection", err)
-	}
-	if _, err := os.Stat(filepath.Join(target, engineFlowEventsPinName)); err != nil {
-		t.Fatalf("redirected pin was removed: %v", err)
 	}
 }
 
@@ -230,8 +191,13 @@ func TestRemoveOwnedEnginePinUnlinksSymlinkWithoutFollowingTarget(t *testing.T) 
 		t.Fatalf("create owned symlink: %v", err)
 	}
 
-	if err := removeOwnedEnginePin(linkPath); err != nil {
-		t.Fatalf("removeOwnedEnginePin: %v", err)
+	dir, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+	if err := removeOwnedEnginePinAt(int(dir.Fd()), filepath.Base(linkPath)); err != nil {
+		t.Fatalf("removeOwnedEnginePinAt: %v", err)
 	}
 	if _, err := os.Lstat(linkPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("owned symlink remains: %v", err)
@@ -241,7 +207,7 @@ func TestRemoveOwnedEnginePinUnlinksSymlinkWithoutFollowingTarget(t *testing.T) 
 	}
 }
 
-func TestRemoveOwnedEnginePinRejectsSymlinkedParent(t *testing.T) {
+func TestCleanupDirectoryRejectsSymlinkedParent(t *testing.T) {
 	root := t.TempDir()
 	target := t.TempDir()
 	if err := os.WriteFile(filepath.Join(target, engineFlowEventsPinName), []byte("preserve"), 0o600); err != nil {
@@ -252,16 +218,16 @@ func TestRemoveOwnedEnginePinRejectsSymlinkedParent(t *testing.T) {
 		t.Fatalf("create pin-directory symlink: %v", err)
 	}
 
-	err := removeOwnedEnginePin(filepath.Join(linkedDirectory, engineFlowEventsPinName))
+	_, err := openEngineDirectoryNoFollow(linkedDirectory, "ZTAP cleanup directory")
 	if err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("removeOwnedEnginePin error = %v, want parent symlink rejection", err)
+		t.Fatalf("openEngineDirectoryNoFollow error = %v, want parent symlink rejection", err)
 	}
 	if _, err := os.Stat(filepath.Join(target, engineFlowEventsPinName)); err != nil {
 		t.Fatalf("redirected pin was removed: %v", err)
 	}
 }
 
-func TestRemoveOwnedEnginePinRejectsSymlinkedParentComponent(t *testing.T) {
+func TestCleanupDirectoryRejectsSymlinkedParentComponent(t *testing.T) {
 	base := t.TempDir()
 	target := t.TempDir()
 	link := filepath.Join(base, "redirect")
@@ -276,26 +242,12 @@ func TestRemoveOwnedEnginePinRejectsSymlinkedParentComponent(t *testing.T) {
 		t.Fatalf("create redirected pin: %v", err)
 	}
 
-	err := removeOwnedEnginePin(pinPath)
+	_, err := openEngineDirectoryNoFollow(filepath.Dir(pinPath), "ZTAP cleanup directory")
 	if err == nil || !strings.Contains(err.Error(), "symlink component") {
-		t.Fatalf("removeOwnedEnginePin error = %v, want symlink-component rejection", err)
+		t.Fatalf("openEngineDirectoryNoFollow error = %v, want symlink-component rejection", err)
 	}
 	if _, err := os.Stat(filepath.Join(target, "ztap", engineFlowEventsPinName)); err != nil {
 		t.Fatalf("redirected pin was removed: %v", err)
-	}
-}
-
-func TestEnsureEnginePinDirectoryCreatesDirectory(t *testing.T) {
-	root := t.TempDir()
-	if err := ensureEnginePinDirectory(root); err != nil {
-		t.Fatalf("ensureEnginePinDirectory: %v", err)
-	}
-	info, err := os.Stat(filepath.Join(root, "ztap"))
-	if err != nil {
-		t.Fatalf("stat created pin directory: %v", err)
-	}
-	if !info.IsDir() {
-		t.Fatal("created pin path is not a directory")
 	}
 }
 
@@ -358,14 +310,14 @@ func TestEnginePinPathAtRejectsInvalidName(t *testing.T) {
 	}
 }
 
-func TestEnsureEnginePinDirectoryRejectsSymlink(t *testing.T) {
+func TestOpenOrCreateEnginePinDirectoryRejectsSymlink(t *testing.T) {
 	root := t.TempDir()
 	target := t.TempDir()
 	if err := os.Symlink(target, filepath.Join(root, "ztap")); err != nil {
 		t.Fatalf("create pin-directory symlink: %v", err)
 	}
-	if err := ensureEnginePinDirectory(root); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("ensureEnginePinDirectory error = %v, want symlink rejection", err)
+	if _, err := openOrCreateEnginePinDirectory(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("openOrCreateEnginePinDirectory error = %v, want symlink rejection", err)
 	}
 	entries, err := os.ReadDir(target)
 	if err != nil {
@@ -389,7 +341,7 @@ func TestOpenEngineDirectoryNoFollowRejectsSymlinkComponent(t *testing.T) {
 	}
 }
 
-func TestEnsureEnginePinDirectoryRejectsSymlinkedRootComponent(t *testing.T) {
+func TestOpenOrCreateEnginePinDirectoryRejectsSymlinkedRootComponent(t *testing.T) {
 	base := t.TempDir()
 	target := t.TempDir()
 	link := filepath.Join(base, "redirect")
@@ -397,8 +349,8 @@ func TestEnsureEnginePinDirectoryRejectsSymlinkedRootComponent(t *testing.T) {
 		t.Fatalf("create intermediate directory symlink: %v", err)
 	}
 
-	if err := ensureEnginePinDirectory(filepath.Join(link, "bpffs")); err == nil || !strings.Contains(err.Error(), "symlink component") {
-		t.Fatalf("ensureEnginePinDirectory error = %v, want symlink-component rejection", err)
+	if _, err := openOrCreateEnginePinDirectory(filepath.Join(link, "bpffs")); err == nil || !strings.Contains(err.Error(), "symlink component") {
+		t.Fatalf("openOrCreateEnginePinDirectory error = %v, want symlink-component rejection", err)
 	}
 }
 
