@@ -222,30 +222,6 @@ func openOrCreateEnginePinDirectory(root string) (result *os.File, resultErr err
 	return pinDirectory, nil
 }
 
-func (e *LinuxEngine) FlowEventsMap() *ebpf.Map {
-	return e.store.maps["flow_events"]
-}
-
-func (e *LinuxEngine) DecisionCountsMap() *ebpf.Map {
-	return e.store.maps["decision_counts"]
-}
-
-func (e *LinuxEngine) EpochDecisionCountsMap() *ebpf.Map {
-	return e.store.maps["decision_epoch_counts"]
-}
-
-func (e *LinuxEngine) EventDropsMap() *ebpf.Map {
-	return e.store.maps["event_drops"]
-}
-
-func (e *LinuxEngine) EpochEventDropsMap() *ebpf.Map {
-	return e.store.maps["event_drop_epoch_counts"]
-}
-
-func (e *LinuxEngine) AgentStatusMap() *ebpf.Map {
-	return e.store.maps["agent_status"]
-}
-
 // MetricsSnapshot reads the stable aggregate counters without consuming the
 // flow ring buffer. The engine mutex keeps the active inner-map handle and
 // slot-cleanup count consistent with concurrent Apply and Close calls.

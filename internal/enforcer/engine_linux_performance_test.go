@@ -316,7 +316,7 @@ func TestPhase5FlowAccounting(t *testing.T) {
 		t.Fatalf("apply flow-accounting policy: %v", err)
 	}
 
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow-accounting reader: %v", err)
 	}
