@@ -33,18 +33,6 @@ func (e NativeDecodeError) Unwrap() error { return e.Err }
 // ExitCode lets the CLI map input syntax/read failures to status 2.
 func (NativeDecodeError) ExitCode() int { return 2 }
 
-type nativeMetaWire struct {
-	Name        string            `yaml:"name"`
-	Namespace   string            `yaml:"namespace"`
-	Labels      map[string]string `yaml:"labels"`
-	Annotations map[string]string `yaml:"annotations"`
-}
-
-type nativeHeader struct {
-	APIVersion string `yaml:"apiVersion"`
-	Kind       string `yaml:"kind"`
-}
-
 // DecodeNativePolicies decodes multi-document YAML and expands
 // NetworkPolicyList items. It performs strict structural decoding but leaves
 // semantic subset validation to ValidateNativePolicies.
@@ -78,17 +66,9 @@ func DecodeNativePolicies(data []byte) ([]NativeNetworkPolicy, error) {
 			}
 		}
 
-		var header nativeHeader
-		if err := root.Decode(&header); err != nil {
-			return nil, NativeValidationError{
-				Document: document,
-				Field:    "document",
-				Message:  fmt.Sprintf("must be a Kubernetes object: %v", err),
-			}
-		}
-
-		list := header.Kind == NativeNetworkPolicyListKind
-		if !list && header.Kind != NativeNetworkPolicyKind {
+		kind := mappingString(root, "kind")
+		list := kind == NativeNetworkPolicyListKind
+		if !list && kind != NativeNetworkPolicyKind {
 			return nil, nativeShapeError(document, "kind", "must be NetworkPolicy or NetworkPolicyList")
 		}
 		if err := validateNativeFieldNames(root, "", document, list); err != nil {
@@ -96,7 +76,7 @@ func DecodeNativePolicies(data []byte) ([]NativeNetworkPolicy, error) {
 		}
 		items := []*yaml.Node{root}
 		if list {
-			if header.APIVersion != NativeNetworkPolicyAPIVersion {
+			if mappingString(root, "apiVersion") != NativeNetworkPolicyAPIVersion {
 				return nil, nativeShapeError(document, "apiVersion", "must be networking.k8s.io/v1")
 			}
 			values := mappingValue(root, "items")
@@ -129,10 +109,14 @@ func nativeEmptyDocument(node *yaml.Node) bool {
 	return nativeNullNode(root) && root.Value == ""
 }
 
+func nativeString(node *yaml.Node) bool {
+	return node.Kind == yaml.ScalarNode && node.Tag == "!!str"
+}
+
 func mappingValue(root *yaml.Node, key string) *yaml.Node {
-	if root != nil {
+	if root != nil && root.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(root.Content); i += 2 {
-			if root.Content[i].Value == key && !nativeNullNode(root.Content[i+1]) {
+			if nativeString(root.Content[i]) && root.Content[i].Value == key && !nativeNullNode(root.Content[i+1]) {
 				return root.Content[i+1]
 			}
 		}
@@ -140,41 +124,52 @@ func mappingValue(root *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
+func mappingString(root *yaml.Node, key string) string {
+	if value := mappingValue(root, key); value != nil && nativeString(value) {
+		return value.Value
+	}
+	return ""
+}
+
+// stringMapNativeField has already checked every key and value.
+func metadataStrings(metadata *yaml.Node, key string) map[string]string {
+	node := mappingValue(metadata, key)
+	if node == nil {
+		return nil
+	}
+	values := make(map[string]string, len(node.Content)/2)
+	for i := 0; i < len(node.Content); i += 2 {
+		values[node.Content[i].Value] = node.Content[i+1].Value
+	}
+	return values
+}
+
 // Check presence before decoding value fields. Only the checked spec crosses
 // the JSON boundary, so exported server metadata stays outside the compiler.
 func decodePolicy(item *yaml.Node, document int, prefix string) (NativeNetworkPolicy, error) {
-	var envelope struct {
-		APIVersion string          `yaml:"apiVersion"`
-		Kind       string          `yaml:"kind"`
-		Metadata   *nativeMetaWire `yaml:"metadata"`
-	}
+	metadata := mappingValue(item, "metadata")
+	name, namespace := mappingString(metadata, "name"), mappingString(metadata, "namespace")
 	invalid := func(field, message string) (NativeNetworkPolicy, error) {
 		e := nativeShapeError(document, prefix+field, message)
-		if m := envelope.Metadata; m != nil {
-			e.Name = m.Name
-			e.Namespace = m.Namespace
-		}
+		e.Name, e.Namespace = name, namespace
 		return NativeNetworkPolicy{}, e
 	}
-	if err := item.Decode(&envelope); err != nil {
-		return invalid("document", err.Error())
-	}
+	kind, version := mappingString(item, "kind"), mappingString(item, "apiVersion")
 	if prefix != "" {
-		if envelope.Kind == "" {
-			envelope.Kind = NativeNetworkPolicyKind
+		if kind == "" {
+			kind = NativeNetworkPolicyKind
 		}
-		if envelope.APIVersion == "" {
-			envelope.APIVersion = NativeNetworkPolicyAPIVersion
+		if version == "" {
+			version = NativeNetworkPolicyAPIVersion
 		}
 	}
-	if envelope.APIVersion != NativeNetworkPolicyAPIVersion {
+	if version != NativeNetworkPolicyAPIVersion {
 		return invalid("apiVersion", "must be networking.k8s.io/v1")
 	}
-	if envelope.Kind != NativeNetworkPolicyKind {
+	if kind != NativeNetworkPolicyKind {
 		return invalid("kind", "must be NetworkPolicy")
 	}
-	m := envelope.Metadata
-	if m == nil {
+	if metadata == nil {
 		return invalid("metadata", "must be provided")
 	}
 	spec := mappingValue(item, "spec")
@@ -184,9 +179,16 @@ func decodePolicy(item *yaml.Node, document int, prefix string) (NativeNetworkPo
 	if mappingValue(spec, "podSelector") == nil {
 		return invalid("spec.podSelector", "must be provided")
 	}
-	obj := &networkingv1.NetworkPolicy{TypeMeta: metav1.TypeMeta{Kind: envelope.Kind, APIVersion: envelope.APIVersion}, ObjectMeta: metav1.ObjectMeta{Name: m.Name, Namespace: m.Namespace, Labels: m.Labels, Annotations: m.Annotations}}
-	var fields map[string]any
-	if err := spec.Decode(&fields); err != nil {
+	obj := &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{Kind: kind, APIVersion: version},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: namespace,
+			Labels:      metadataStrings(metadata, "labels"),
+			Annotations: metadataStrings(metadata, "annotations"),
+		},
+	}
+	fields, err := checkedSpecValue(spec)
+	if err != nil {
 		return invalid("spec", err.Error())
 	}
 	data, err := json.Marshal(fields)
@@ -197,6 +199,40 @@ func decodePolicy(item *yaml.Node, document int, prefix string) (NativeNetworkPo
 		return invalid("spec", err.Error())
 	}
 	return NativeNetworkPolicy{NetworkPolicy: obj, SourceDocument: document, FieldPrefix: prefix}, nil
+}
+
+// The checked spec contains only objects, lists, strings, nulls and integer
+// ports. Preserve quoted port names and let YAML resolve integer spellings.
+func checkedSpecValue(node *yaml.Node) (any, error) {
+	switch node.Kind {
+	case yaml.MappingNode:
+		fields := make(map[string]any, len(node.Content)/2)
+		for i := 0; i < len(node.Content); i += 2 {
+			value, err := checkedSpecValue(node.Content[i+1])
+			if err != nil {
+				return nil, err
+			}
+			fields[node.Content[i].Value] = value
+		}
+		return fields, nil
+	case yaml.SequenceNode:
+		items := make([]any, len(node.Content))
+		for i, child := range node.Content {
+			value, err := checkedSpecValue(child)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = value
+		}
+		return items, nil
+	default:
+		if nativeString(node) {
+			return node.Value, nil
+		}
+		var value any
+		err := node.Decode(&value)
+		return value, err
+	}
 }
 
 type nativeFieldCheck func(node *yaml.Node, field string, document int) error
@@ -309,7 +345,7 @@ func validateNativeMapping(node *yaml.Node, field string, document int, checks m
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode := node.Content[i]
 		valueNode := node.Content[i+1]
-		if keyNode.Kind != yaml.ScalarNode {
+		if !nativeString(keyNode) {
 			return nativeShapeError(document, field, "field names must be strings")
 		}
 		key := keyNode.Value
@@ -335,7 +371,7 @@ func validateNativeMapping(node *yaml.Node, field string, document int, checks m
 }
 
 func stringNativeField(node *yaml.Node, field string, document int) error {
-	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
+	if !nativeString(node) {
 		return nativeShapeError(document, field, "must be a string")
 	}
 	return nil
@@ -419,7 +455,7 @@ func stringMapNativeField(node *yaml.Node, field string, document int) error {
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key := node.Content[i]
 		value := node.Content[i+1]
-		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+		if !nativeString(key) {
 			return nativeShapeError(document, field, "keys must be strings")
 		}
 		childField := field + "." + key.Value
@@ -427,7 +463,7 @@ func stringMapNativeField(node *yaml.Node, field string, document int) error {
 			return nativeShapeError(document, childField, "duplicate field")
 		}
 		seen[key.Value] = struct{}{}
-		if value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+		if !nativeString(value) {
 			return nativeShapeError(document, childField, "must be a string")
 		}
 	}
@@ -483,15 +519,9 @@ func withNativeNodeContext(err error, root *yaml.Node, document int) error {
 	}
 	validationErr.Document = document
 	contextRoot := nativePolicyContextRoot(root, validationErr.Field)
-	var envelope struct {
-		Metadata *nativeMetaWire `yaml:"metadata"`
-	}
-	if contextRoot != nil {
-		if decodeErr := contextRoot.Decode(&envelope); decodeErr == nil && envelope.Metadata != nil {
-			validationErr.Namespace = envelope.Metadata.Namespace
-			validationErr.Name = envelope.Metadata.Name
-		}
-	}
+	metadata := mappingValue(contextRoot, "metadata")
+	validationErr.Namespace = mappingString(metadata, "namespace")
+	validationErr.Name = mappingString(metadata, "name")
 	return validationErr
 }
 
@@ -507,15 +537,9 @@ func nativePolicyContextRoot(root *yaml.Node, field string) *yaml.Node {
 	if err != nil || index < 0 || root.Kind != yaml.MappingNode {
 		return root
 	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value != "items" {
-			continue
-		}
-		items := root.Content[i+1]
-		if items.Kind == yaml.SequenceNode && index < len(items.Content) {
-			return items.Content[index]
-		}
-		break
+	items := mappingValue(root, "items")
+	if items != nil && items.Kind == yaml.SequenceNode && index < len(items.Content) {
+		return items.Content[index]
 	}
 	return root
 }

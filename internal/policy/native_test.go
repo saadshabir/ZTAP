@@ -259,6 +259,69 @@ items:
 	}
 }
 
+func TestNativePolicyRequiresStringFieldNames(t *testing.T) {
+	const policy = `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sample}
+spec: {podSelector: {}}
+`
+	for _, tc := range []struct {
+		name, input, field string
+	}{
+		{"binary spec", strings.Replace(policy, "spec:", "!!binary spec:", 1), ""},
+		{"tagged selector", strings.Replace(policy, "podSelector:", "!custom podSelector:", 1), "spec"},
+		{"list item", `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicyList
+items:
+- metadata: {name: sample}
+  !!binary spec: {podSelector: {}}
+`, "items[0]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadNativePoliciesFromBytes([]byte(tc.input))
+			var invalid NativeValidationError
+			if !errors.As(err, &invalid) || invalid.Message != "field names must be strings" ||
+				invalid.Field != tc.field || invalid.Name != "sample" || invalid.ExitCode() != 1 {
+				t.Fatalf("unexpected diagnostic: %v", err)
+			}
+		})
+	}
+	if _, err := LoadNativePoliciesFromBytes([]byte(strings.Replace(policy, "spec:", "!!str spec:", 1))); err != nil {
+		t.Fatalf("explicit string key rejected: %v", err)
+	}
+}
+
+func TestNativePolicyPreservesYAMLScalarTypes(t *testing.T) {
+	const input = `apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sample
+  labels: {release: "001"}
+  annotations: {enabled: "true"}
+spec:
+  podSelector: {matchLabels: {release: "001"}}
+  policyTypes: null
+  ingress:
+  - from: [{podSelector: {}}]
+    ports: [{port: 0x50, protocol: null, endPort: null}, {port: "https"}]
+`
+	policies, err := LoadNativePoliciesFromBytes([]byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := policies[0]
+	if got.Labels["release"] != "001" || got.Annotations["enabled"] != "true" ||
+		got.Spec.PodSelector.MatchLabels["release"] != "001" || got.Spec.PolicyTypes != nil {
+		t.Fatalf("unexpected metadata or selector: %+v", got.NetworkPolicy)
+	}
+	ports := got.Spec.Ingress[0].Ports
+	if len(ports) != 2 || ports[0].Protocol != nil || ports[0].EndPort != nil ||
+		ports[0].Port == nil || *ports[0].Port != intstr.FromInt(80) ||
+		ports[1].Port == nil || *ports[1].Port != intstr.FromString("https") {
+		t.Fatalf("unexpected ports: %+v", ports)
+	}
+}
+
 func TestNativePolicyTypesMustMatchRules(t *testing.T) {
 	tests := []struct {
 		name        string
