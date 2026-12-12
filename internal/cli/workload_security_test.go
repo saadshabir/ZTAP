@@ -49,7 +49,7 @@ func TestPacketSocketIsolationChecksEveryContainer(t *testing.T) {
 				case "ephemeral":
 					pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "bad", SecurityContext: security}}}
 				}
-				if err := validatePacketSocketIsolation([]corev1.Pod{pod}); err == nil || !strings.Contains(err.Error(), "apps/unsafe container bad") {
+				if err := validatePacketSocketIsolation([]*corev1.Pod{&pod}); err == nil || !strings.Contains(err.Error(), "apps/unsafe container bad") {
 					t.Fatalf("unsafe container accepted or unidentified: %v", err)
 				}
 			})
@@ -61,7 +61,7 @@ func TestPacketSocketIsolationAllowsSafeAndOutOfScopePods(t *testing.T) {
 	security := safeWorkloadSecurityContext()
 	security.Capabilities.Drop = []corev1.Capability{"ALL"}
 	security.Capabilities.Add = []corev1.Capability{"NET_BIND_SERVICE"}
-	pods := []corev1.Pod{
+	pods := []*corev1.Pod{
 		{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "safe", SecurityContext: security}}}},
 		{Spec: corev1.PodSpec{HostNetwork: true, Containers: []corev1.Container{{Name: "host"}}}},
 		{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "done"}}}, Status: corev1.PodStatus{Phase: corev1.PodSucceeded}},
