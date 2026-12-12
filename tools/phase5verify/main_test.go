@@ -1863,7 +1863,7 @@ func TestValidateHostedResourceSamplesRequiresOrderedMeasurements(t *testing.T) 
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write malformed resource samples: %v", err)
 	}
-	if err := validateHostedResourceSamples(path, payload); err == nil {
+	if _, err := parseHostedResourceSamples(path, payload); err == nil {
 		t.Fatal("hosted resource verifier accepted unordered or duplicate samples")
 	}
 }
@@ -1878,7 +1878,7 @@ func TestValidateHostedResourceSamplesRejectsFabricatedDerivedValues(t *testing.
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write fabricated derived resource sample: %v", err)
 	}
-	if err := validateHostedResourceSamples(path, payload); err == nil {
+	if _, err := parseHostedResourceSamples(path, payload); err == nil {
 		t.Fatal("hosted resource verifier accepted a fabricated CPU value")
 	}
 }
@@ -1893,7 +1893,7 @@ func TestValidateHostedResourceSamplesRejectsCounterReset(t *testing.T) {
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write reset resource sample: %v", err)
 	}
-	if err := validateHostedResourceSamples(path, payload); err == nil {
+	if _, err := parseHostedResourceSamples(path, payload); err == nil {
 		t.Fatal("hosted resource verifier accepted a CPU counter reset")
 	}
 }
@@ -1908,7 +1908,7 @@ func TestValidateHostedResourceSamplesRejectsInterSampleCounterReset(t *testing.
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write inter-sample reset resource samples: %v", err)
 	}
-	if err := validateHostedResourceSamples(path, payload); err == nil {
+	if _, err := parseHostedResourceSamples(path, payload); err == nil {
 		t.Fatal("hosted resource verifier accepted an inter-sample CPU counter reset")
 	}
 }
@@ -1934,7 +1934,7 @@ func TestValidateHostedResourceSamplesRejectsPeakBelowEndpoint(t *testing.T) {
 		"sample=2 start_cpu_usec=200000 end_cpu_usec=300000 start_memory_current_bytes=115343360 end_memory_current_bytes=115343360 peak_memory_current_bytes=115343360 cpu_cores=0.020000000 memory_current_mib=110.000000 elapsed_ns=5000000000",
 		"sample=3 start_cpu_usec=300000 end_cpu_usec=450000 start_memory_current_bytes=125829120 end_memory_current_bytes=125829120 peak_memory_current_bytes=125829120 cpu_cores=0.030000000 memory_current_mib=120.000000 elapsed_ns=5000000000",
 	}, "\n") + "\n"
-	if err := validateHostedResourceSamples("peak-below-endpoint", payload); err == nil {
+	if _, err := parseHostedResourceSamples("peak-below-endpoint", payload); err == nil {
 		t.Fatal("hosted resource verifier accepted a peak below an endpoint reading")
 	}
 }
