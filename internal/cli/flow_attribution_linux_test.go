@@ -7,10 +7,37 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/saadshabir/ZTAP/internal/enforcer"
 	"github.com/saadshabir/ZTAP/internal/flow"
 	"github.com/saadshabir/ZTAP/internal/policy"
 	"github.com/saadshabir/ZTAP/internal/telemetry"
 )
+
+func publishFlowSubjects(history *flowDecisionHistory, epoch uint64, disposition enforcer.Disposition, subjects map[uint64]telemetry.PodIdentity) {
+	p := flowPublication{history: history, subjects: subjects, nowNS: monotonicNowNS}
+	p.Lock()
+	defer p.Unlock()
+	p.Publish(epoch, disposition)
+}
+
+func TestFlowReaderWaitsForMetadataDuringPublication(t *testing.T) {
+	history := &flowDecisionHistory{}
+	p := flowPublication{history: history, subjects: map[uint64]telemetry.PodIdentity{41: {UID: "new"}}}
+	p.Lock()
+	got := make(chan string, 1)
+	go func() {
+		got <- history.subject(flow.FlowEvent{PolicyEpoch: 6, KernelTimeNS: 1, CgroupID: 41}).UID
+	}()
+	if history.mu.TryRLock() {
+		history.mu.RUnlock()
+		t.Error("reader lock was available before publication")
+	}
+	p.Publish(6, enforcer.Committed)
+	p.Unlock()
+	if uid := <-got; uid != "new" {
+		t.Fatalf("flow arriving during publication got UID %q", uid)
+	}
+}
 
 func TestFlowAttributionKeepsCommittedPodWithDelayedEvent(t *testing.T) {
 	history := &flowDecisionHistory{}
@@ -19,46 +46,63 @@ func TestFlowAttributionKeepsCommittedPodWithDelayedEvent(t *testing.T) {
 			PodIPs: []netip.Addr{netip.MustParseAddr("10.0.0.5")}, CgroupIDs: []uint64{41}, Local: true}})
 	}
 	old, replacement := pod("old"), pod("replacement")
-	apply := func() error { return nil }
-	if err := history.publish(5, apply, old); err != nil {
-		t.Fatal(err)
-	}
-	flipErr := errors.New("flip failed")
-	if err := history.publish(6, func() error { return flipErr }, replacement); !errors.Is(err, flipErr) {
-		t.Fatalf("publish error = %v, want flip failure", err)
-	}
+	publishFlowSubjects(history, 5, enforcer.Committed, old)
 	requireFlowUID(t, history, 6, 1, "")
-	if err := history.publish(6, apply, replacement); err != nil {
-		t.Fatal(err)
-	}
-	if err := history.publish(5, nil, replacement); err != nil {
-		t.Fatal(err)
-	}
+	publishFlowSubjects(history, 6, enforcer.Committed, replacement)
+	publishFlowSubjects(history, 5, enforcer.Unchanged, replacement)
 	requireFlowUID(t, history, 5, 1, "old")
 	requireFlowUID(t, history, 6, 1, "replacement")
 	for epoch := uint64(7); epoch < 7+flowIdentityEpochs; epoch++ {
-		if err := history.publish(epoch, apply, replacement); err != nil {
-			t.Fatal(err)
-		}
+		publishFlowSubjects(history, epoch, enforcer.Committed, replacement)
 	}
 	requireFlowUID(t, history, 5, 1, "")
+}
+
+func TestFlowAttributionClockFailureDoesNotReuseStaleMirror(t *testing.T) {
+	history := &flowDecisionHistory{}
+	const latest = flowIdentityEpochs
+	for epoch := uint64(1); epoch < latest; epoch++ {
+		publishFlowSubjects(history, epoch, enforcer.Committed, map[uint64]telemetry.PodIdentity{41: {UID: "previous"}})
+	}
+	publishFlowSubjects(history, latest, enforcer.Committed, map[uint64]telemetry.PodIdentity{41: {UID: "old"}})
+	clockErr := errors.New("clock unavailable")
+	p := flowPublication{
+		history: history, subjects: map[uint64]telemetry.PodIdentity{41: {UID: "replacement"}},
+		nowNS: func() (uint64, error) { return 0, clockErr },
+	}
+	p.Lock()
+	p.Publish(latest, enforcer.Unchanged)
+	p.Unlock()
+	if !errors.Is(p.cutoffErr, clockErr) {
+		t.Fatal("lost attribution error")
+	}
+	requireFlowUID(t, history, 1, 1, "previous")
+	requireFlowUID(t, history, latest, 99, "")
+	p.nowNS = func() (uint64, error) { return 100, nil }
+	p.Lock()
+	p.Publish(latest, enforcer.Unchanged)
+	p.Unlock()
+	requireFlowUID(t, history, latest, 99, "")
+	requireFlowUID(t, history, latest, 100, "")
+	requireFlowUID(t, history, latest, 101, "replacement")
+	// Only a new commit should evict the oldest retained epoch.
+	requireFlowUID(t, history, 1, 1, "previous")
+	publishFlowSubjects(history, latest+1, enforcer.Committed, p.subjects)
+	requireFlowUID(t, history, 1, 1, "")
+	requireFlowUID(t, history, 2, 1, "previous")
 }
 
 func TestMirrorRecreationUpdatesAttributionWithinPolicyEpoch(t *testing.T) {
 	history := &flowDecisionHistory{}
 	old := map[uint64]telemetry.PodIdentity{41: {UID: "original"}}
 	current := map[uint64]telemetry.PodIdentity{41: {UID: "recreated"}}
-	if err := history.publish(5, func() error { return nil }, old); err != nil {
-		t.Fatal(err)
-	}
+	publishFlowSubjects(history, 5, enforcer.Committed, old)
 	before, err := monotonicNowNS()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range flowIdentityEpochs + 1 {
-		if err := history.publish(5, nil, current); err != nil {
-			t.Fatal(err)
-		}
+		publishFlowSubjects(history, 5, enforcer.Unchanged, current)
 	}
 	after, err := monotonicNowNS()
 	if err != nil {
@@ -77,17 +121,13 @@ func TestBufferedFlowsRetainEachCgroupsIdentityHistory(t *testing.T) {
 			12: {UID: secondMirror, Namespace: "apps"},
 		}
 	}
-	if err := history.publish(5, func() error { return nil }, subjects("first", "second")); err != nil {
-		t.Fatal(err)
-	}
+	publishFlowSubjects(history, 5, enforcer.Committed, subjects("first", "second"))
 	for _, update := range []map[uint64]telemetry.PodIdentity{
 		subjects("replacement", "second"),
 		subjects("replacement", "another"),
 		subjects("replacement", "latest"),
 	} {
-		if err := history.publish(5, nil, update); err != nil {
-			t.Fatal(err)
-		}
+		publishFlowSubjects(history, 5, enforcer.Unchanged, update)
 	}
 	// All three events were buffered at the beginning of the epoch. Only the
 	// second mirror changed twice and exhausted its own retained history.
@@ -105,9 +145,7 @@ func TestRecoveredFlowEpochExcludesOldRingRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	history := &flowDecisionHistory{}
-	if err := history.publish(5, nil, map[uint64]telemetry.PodIdentity{41: {UID: "current"}}); err != nil {
-		t.Fatal(err)
-	}
+	publishFlowSubjects(history, 5, enforcer.Unchanged, map[uint64]telemetry.PodIdentity{41: {UID: "current"}})
 	after, err := monotonicNowNS()
 	if err != nil {
 		t.Fatal(err)
@@ -131,9 +169,7 @@ func TestFlowNamespaceExclusionsAfterRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := history.publish(5, nil, map[uint64]telemetry.PodIdentity{41: subject}); err != nil {
-		t.Fatal(err)
-	}
+	publishFlowSubjects(history, 5, enforcer.Unchanged, map[uint64]telemetry.PodIdentity{41: subject})
 	buffered := history.subject(flow.FlowEvent{PolicyEpoch: 5, CgroupID: 41, KernelTimeNS: before})
 	exclusions := []string{subject.Namespace}
 	if !excludeFlowSubject(buffered, exclusions) || !excludeFlowSubject(subject, exclusions) {

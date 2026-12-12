@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/netip"
+	"sync"
 
 	"github.com/saadshabir/ZTAP/internal/policy"
 )
@@ -29,8 +30,52 @@ const (
 // Engine applies complete, kernel-neutral policy snapshots to one node.
 // Implementations own their programs, maps, links, and cleanup lifecycle.
 type Engine interface {
-	Apply(context.Context, Candidate) error
+	Apply(context.Context, Candidate) (ApplyResult, error)
 	Close() error
+}
+
+// Disposition describes kernel publication independently of lifecycle errors.
+type Disposition uint8
+
+const (
+	NotCommitted Disposition = iota // The proposal was not accepted by the kernel engine.
+	Unchanged                       // Validated against the existing committed state.
+	Committed                       // Published a new active configuration.
+)
+
+func (d Disposition) String() string {
+	switch d {
+	case Committed:
+		return "committed"
+	case Unchanged:
+		return "unchanged"
+	default:
+		return "not_committed"
+	}
+}
+
+// ApplyResult reports the outcome of one proposal. StateKnown makes Epoch and
+// CleanupPending authoritative even before the first successful commit. Dry runs
+// and failures before acquiring the engine lock leave StateKnown false.
+type ApplyResult struct {
+	Disposition    Disposition
+	Epoch          uint64
+	StateKnown     bool
+	CleanupPending bool
+}
+
+// Active reports whether the candidate describes the active policy, even if
+// publishing the controller's lifecycle status subsequently failed.
+func (r ApplyResult) Active() bool {
+	return r.Disposition == Committed || r.Disposition == Unchanged
+}
+
+// EpochMetadata synchronizes readers with a prepared metadata update. The
+// engine holds the lock across the flip and Publish, and skips Publish on
+// failure. Publish must be local and must not call back into the engine.
+type EpochMetadata interface {
+	sync.Locker
+	Publish(epoch uint64, disposition Disposition)
 }
 
 // EngineMetricsSnapshot is the bounded, process-owned observability surface
@@ -43,6 +88,7 @@ type EngineMetricsSnapshot struct {
 	Decisions           []EngineDecisionMetric
 	EventDrops          []EngineEventDropMetric
 	SlotCleanupFailures uint64
+	CleanupPending      bool
 }
 
 type EngineDecisionMetric struct {

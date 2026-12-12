@@ -86,10 +86,33 @@ coverage requires the [pre-runtime gate](deployment.md#reboot-protection-on-syst
 
 ## Publication and recovery
 
-The commit point is the successful active configuration flip. The optional
-epoch callback must execute and return the flip result for a change. It gets
-a nil flip for an identical set. The current API returns an error without an
-explicit commit disposition.
+The commit point is the successful active configuration flip. In Phase 3 the
+[engine](../internal/enforcer/engine_core.go) alone performs the flip. It
+returns an [application result](../internal/enforcer/engine.go) alongside
+any error. Reconciliation carries this result separately from the compiled
+proposal and its diagnostics.
+
+| Disposition | Kernel outcome |
+| --- | --- |
+| `NotCommitted` | The attempt did not publish or accept the proposal. This includes validation failures, blocked cleanup retries and failed flips. Dry run also leaves the result at this zero value. |
+| `Unchanged` | Validation and required cleanup succeeded and the normalized proposal matches the active policy. No flip occurred. |
+| `Committed` | The engine flipped the active configuration exactly once. The new policy remains active even if lifecycle publication fails. |
+
+Once the engine acquires its transaction lock, it sets `StateKnown` on the
+result. `Epoch` identifies the active policy at return and `CleanupPending`
+covers both inactive slots and links awaiting removal. Epoch zero means the
+first commit has yet to occur. Dry runs and errors before entering the
+transaction leave `StateKnown` false. A failed lifecycle write never authorizes
+rollback. Shutdown and failed adoption close local handles. Rollback and
+retirement explicitly remove only uncommitted or obsolete links.
+
+When flow export is enabled, the agent prepares the Pod index before applying.
+The engine locks attribution readers across the flip and metadata installation.
+A failed flip only releases the lock. An unchanged epoch can refresh mirror Pod
+metadata with a monotonic cutoff that excludes earlier buffered records from
+the new identity. If the clock fails, that epoch remains unattributed until a
+successful refresh restores its history entry in place. Export, lifecycle
+updates and cleanup run outside the lock.
 
 | Observation | Effect |
 | --- | --- |
@@ -101,10 +124,12 @@ explicit commit disposition.
 | Retired readers remain or clearing fails | Defer slot cleanup. Successful publication stands. Wait for quiescence before reuse. |
 
 The first reconciliation exits on ordinary errors. Uncertain committed
-identity retries even at startup. Later failures clear readiness with
-`apply_error` and retry with backoff from one second to one minute without requiring another event.
-Successful enforcement with quarantined subjects remains unready. Readiness
-alone cannot distinguish the two sides of a failed apply.
+identity retries even at startup. Later failures clear readiness and retry
+with backoff from one second to one minute without requiring another event.
+`apply_error` preserves prior policy gauges. With `status_error`, the
+candidate is active and the agent updates enforcement gauges and classification
+timing while withholding readiness and the success timestamp. Successful
+enforcement with quarantined subjects remains unready.
 
 On restart, recover pins before informer sync. Verify the boot, ABI 3,
 packet semantics 2, inventory, owners and link targets. A populated inactive
@@ -129,5 +154,6 @@ exercise actual kernel objects and cluster continuity separately.
 | Candidate equivalence, ownership conflicts and dry-run capacity | [Normalized slots and identities](../internal/enforcer/native_engine_test.go), [container replacement](../internal/cli/workload_index_linux_test.go), [agent loop and limits](../internal/cli/native_agent_linux_test.go) |
 | Incomplete and recovered identities | [Running status](../internal/cli/recovered_identity_linux_test.go), [live owners and replacement](../internal/enforcer/recovered_subject_linux_integration_test.go) |
 | Identical and classification-only sets, interrupted slots, flip and lifecycle failures | [Recovered engine](../internal/enforcer/recovery_test.go), [transaction ordering](../internal/enforcer/engine_core_test.go) |
+| Publication, flow identity and operator-visible state | [Kernel decisions after status failure](../internal/enforcer/engine_linux_integration_test.go), [attribution barrier](../internal/cli/flow_attribution_linux_test.go), [readiness and metrics](../internal/cli/native_agent_linux_test.go) |
 | Guarded versus unguarded candidates and interrupted upgrades | [Guard precondition](../internal/enforcer/engine_linux_test.go), [privileged checkpoint recovery](../internal/enforcer/guard_linux_integration_test.go) |
 | Accepted and rejected policies, quarantine and capacity | [Offline inputs](../internal/policy/native_test.go), [compiler](../internal/policy/compiler_test.go) |

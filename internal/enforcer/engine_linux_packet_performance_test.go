@@ -103,7 +103,7 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create packet-performance engine sample %d: %v", sample+1, err)
 		}
-		if err := engine.Apply(context.Background(), Candidate{Owners: owners, Policy: phase5PacketPolicySet(t, subjectIDs,
+		if _, err := engine.Apply(context.Background(), Candidate{Owners: owners, Policy: phase5PacketPolicySet(t, subjectIDs,
 			uint16(enforcedUDP.LocalAddr().(*net.UDPAddr).Port),
 			uint16(enforcedTCPListener.Addr().(*net.TCPAddr).Port))}); err != nil {
 			_ = engine.Close()

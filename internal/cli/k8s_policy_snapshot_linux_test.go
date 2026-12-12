@@ -34,10 +34,10 @@ type snapshotCapturingEngine struct {
 	owners map[uint64]enforcer.WorkloadIdentity
 }
 
-func (e *snapshotCapturingEngine) Apply(_ context.Context, candidate enforcer.Candidate) error {
+func (e *snapshotCapturingEngine) Apply(_ context.Context, candidate enforcer.Candidate) (enforcer.ApplyResult, error) {
 	e.calls++
 	e.set, e.owners = candidate.Policy, candidate.Owners
-	return nil
+	return enforcer.ApplyResult{Disposition: enforcer.Committed, Epoch: uint64(e.calls), StateKnown: true}, nil
 }
 
 func (*snapshotCapturingEngine) Close() error { return nil }
@@ -378,7 +378,7 @@ func TestNativePolicySnapshotCorrectsAndDeletesRejectedPolicyWithoutRestart(t *t
 	}
 
 	status := &nativeAgentHTTP{reason: "starting"}
-	reconcile := func() policy.CompileResult {
+	reconcile := func() enforcer.ReconcileResult {
 		t.Helper()
 		policies, input, telemetry, err := nativePolicySnapshot("node-a", policyLister, podLister, namespaceLister, nodeLister, resolver)
 		if err != nil {
@@ -390,8 +390,7 @@ func TestNativePolicySnapshotCorrectsAndDeletesRejectedPolicyWithoutRestart(t *t
 			t.Fatalf("ReconcileNativePolicySnapshot: %v", err)
 		}
 		status.recordResolutionTelemetry(telemetry.unresolvedRunningContainers)
-		status.recordReconciliation(len(policies), result, nil, time.Millisecond, false)
-		status.markApplied(result, false)
+		status.recordReconciliation(t.Context(), len(policies), result, nil, time.Millisecond, false)
 		return result
 	}
 	assertReadiness := func(wantReady bool, wantReason string) {

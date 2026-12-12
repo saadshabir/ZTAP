@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -44,6 +45,13 @@ func (s *fakePolicyStore) record(call string) {
 		*s.callSequence = append(*s.callSequence, call)
 	}
 }
+
+func (s *fakePolicyStore) ValidateCandidate(_ context.Context, candidate Candidate) error {
+	return candidate.validateOwners(false)
+}
+
+func (s *fakePolicyStore) MarkEnforcing() error { return nil }
+func (s *fakePolicyStore) MarkStopping() error  { return nil }
 
 func (s *fakePolicyStore) ClearSlot(slot uint32) error {
 	s.record("clear:" + slotString(slot))
@@ -89,7 +97,7 @@ func (s *fakePolicyStore) Close() error {
 type fakeLinker struct {
 	links        map[uint64]*fakeLink
 	attachErr    map[uint64]error
-	partialLinks map[uint64]io.Closer
+	partialLinks map[uint64]subjectLink
 	callSequence *[]string
 }
 
@@ -97,12 +105,12 @@ func newFakeLinker(sequence *[]string) *fakeLinker {
 	return &fakeLinker{
 		links:        make(map[uint64]*fakeLink),
 		attachErr:    make(map[uint64]error),
-		partialLinks: make(map[uint64]io.Closer),
+		partialLinks: make(map[uint64]subjectLink),
 		callSequence: sequence,
 	}
 }
 
-func (l *fakeLinker) Attach(_ context.Context, owner WorkloadIdentity) (io.Closer, error) {
+func (l *fakeLinker) Attach(_ context.Context, owner WorkloadIdentity) (subjectLink, error) {
 	cgroupID := owner.CgroupID
 	if l.callSequence != nil {
 		*l.callSequence = append(*l.callSequence, "attach:"+uintString(cgroupID))
@@ -118,7 +126,8 @@ func (l *fakeLinker) Attach(_ context.Context, owner WorkloadIdentity) (io.Close
 type fakeLink struct {
 	cgroupID     uint64
 	closed       int
-	closeErr     error
+	removed      int
+	removeErr    error
 	callSequence *[]string
 }
 
@@ -127,7 +136,15 @@ func (l *fakeLink) Close() error {
 	if l.callSequence != nil {
 		*l.callSequence = append(*l.callSequence, "close-link:"+uintString(l.cgroupID))
 	}
-	return l.closeErr
+	return nil
+}
+
+func (l *fakeLink) Remove() error {
+	l.removed++
+	if l.callSequence != nil {
+		*l.callSequence = append(*l.callSequence, "remove-link:"+uintString(l.cgroupID))
+	}
+	return l.removeErr
 }
 
 func TestEngineApplyPublishesCompleteCandidateAndDetachesRemovedSubjectsAfterFlip(t *testing.T) {
@@ -136,7 +153,7 @@ func TestEngineApplyPublishesCompleteCandidateAndDetachesRemovedSubjectsAfterFli
 	linker := newFakeLinker(&sequence)
 	engine := newEngineCore(store, linker, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("first apply: %v", err)
 	}
 	if store.active != (activeConfiguration{Slot: 1, PolicyEpoch: 1}) {
@@ -145,26 +162,26 @@ func TestEngineApplyPublishesCompleteCandidateAndDetachesRemovedSubjectsAfterFli
 	if indexOf(sequence, "quiescent:0") < 0 {
 		t.Fatalf("first commit did not retire slot 0: %v", sequence)
 	}
-	if linker.links[10].closed != 0 {
-		t.Fatal("new subject link was closed after successful commit")
+	if linker.links[10].removed != 0 {
+		t.Fatal("new subject link was removed after successful commit")
 	}
 
 	sequence = sequence[:0]
 	linker.callSequence = &sequence
-	if err := engine.Apply(context.Background(), testCandidate(20)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(20)); err != nil {
 		t.Fatalf("second apply: %v", err)
 	}
 	if store.active != (activeConfiguration{Slot: 0, PolicyEpoch: 2}) {
 		t.Fatalf("second active config = %+v", store.active)
 	}
-	if linker.links[10].closed != 1 {
-		t.Fatalf("removed subject link closed %d times, want 1", linker.links[10].closed)
+	if linker.links[10].removed != 1 {
+		t.Fatalf("obsolete subject link removed %d times, want 1", linker.links[10].removed)
 	}
 	if got := indexOf(sequence, "flip:0"); got < 0 {
 		t.Fatalf("missing candidate flip in sequence %v", sequence)
 	}
-	if flip, closeOld := indexOf(sequence, "flip:0"), indexOf(sequence, "close-link:10"); closeOld <= flip {
-		t.Fatalf("removed link closed before commit: %v", sequence)
+	if flip, removeOld := indexOf(sequence, "flip:0"), indexOf(sequence, "remove-link:10"); removeOld <= flip {
+		t.Fatalf("old link removed before commit: %v", sequence)
 	}
 	if indexOf(sequence, "quiescent:1") < 0 {
 		t.Fatalf("second commit did not retire slot 1: %v", sequence)
@@ -181,15 +198,15 @@ func TestEngineApplyRollsBackPartialPopulationAndLinkAttachment(t *testing.T) {
 	store := newFakePolicyStore()
 	linker := newFakeLinker(nil)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 
 	store.populateErr = errors.New("injected map write failure")
 	store.partialWrite = true
-	err := engine.Apply(context.Background(), testCandidate(20))
-	if err == nil || !strings.Contains(err.Error(), "injected map write failure") {
-		t.Fatalf("population error = %v", err)
+	got, err := engine.Apply(t.Context(), testCandidate(20))
+	if !errors.Is(err, store.populateErr) || got != (ApplyResult{Disposition: NotCommitted, Epoch: 1, StateKnown: true}) {
+		t.Fatalf("partial population = %+v, %v", got, err)
 	}
 	if store.active != (activeConfiguration{Slot: 1, PolicyEpoch: 1}) {
 		t.Fatalf("failed population changed active config: %+v", store.active)
@@ -197,16 +214,16 @@ func TestEngineApplyRollsBackPartialPopulationAndLinkAttachment(t *testing.T) {
 	if _, exists := store.slots[0]; exists {
 		t.Fatal("partially populated candidate slot was not cleared")
 	}
-	if linker.links[10].closed != 0 {
+	if linker.links[10].removed != 0 {
 		t.Fatal("failed candidate disturbed the active subject link")
 	}
 
 	store.populateErr = nil
 	store.partialWrite = false
 	linker.attachErr[20] = errors.New("injected attach failure")
-	err = engine.Apply(context.Background(), testCandidate(20))
-	if err == nil || !strings.Contains(err.Error(), "injected attach failure") {
-		t.Fatalf("attach error = %v", err)
+	got, err = engine.Apply(t.Context(), testCandidate(20))
+	if !errors.Is(err, linker.attachErr[20]) || got != (ApplyResult{Disposition: NotCommitted, Epoch: 1, StateKnown: true}) {
+		t.Fatalf("failed attachment = %+v, %v", got, err)
 	}
 	if store.active != (activeConfiguration{Slot: 1, PolicyEpoch: 1}) {
 		t.Fatalf("failed attachment changed active config: %+v", store.active)
@@ -223,7 +240,7 @@ func TestEngineApplyCancellationAfterPopulationClearsCandidate(t *testing.T) {
 	store.populateHook = cancel
 	engine := newEngineCore(store, newFakeLinker(nil), nil)
 
-	err := engine.Apply(ctx, testCandidate(10))
+	_, err := engine.Apply(ctx, testCandidate(10))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation error = %v, want context.Canceled", err)
 	}
@@ -241,40 +258,36 @@ func TestEngineApplyCancellationWhileWaitingForLifecycleLock(t *testing.T) {
 	engine.mu.Lock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- engine.Apply(ctx, testCandidate(10))
-	}()
-	err := <-done
+	got, err := engine.Apply(ctx, testCandidate(10))
 	engine.mu.Unlock()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("waiting apply error = %v, want context deadline", err)
+	if !errors.Is(err, context.DeadlineExceeded) || got != (ApplyResult{}) {
+		t.Fatalf("waiting apply = %+v, %v, want unknown state and context deadline", got, err)
 	}
 	if len(store.calls) != 0 {
 		t.Fatalf("waiting apply mutated store: %v", store.calls)
 	}
 }
 
-func TestEngineApplyFlipFailureClosesOnlyNewLinks(t *testing.T) {
+func TestEngineApplyFlipFailureRemovesOnlyNewLinks(t *testing.T) {
 	store := newFakePolicyStore()
 	linker := newFakeLinker(nil)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 
 	store.flipErr = errors.New("injected config map update failure")
-	err := engine.Apply(context.Background(), testCandidate(20))
+	_, err := engine.Apply(context.Background(), testCandidate(20))
 	if err == nil || !strings.Contains(err.Error(), "config map update failure") {
 		t.Fatalf("flip error = %v", err)
 	}
 	if store.active != (activeConfiguration{Slot: 1, PolicyEpoch: 1}) {
 		t.Fatalf("failed flip changed active config: %+v", store.active)
 	}
-	if linker.links[20].closed != 1 {
-		t.Fatalf("candidate link closed %d times, want 1", linker.links[20].closed)
+	if linker.links[20].removed != 1 {
+		t.Fatalf("candidate link removed %d times, want 1", linker.links[20].removed)
 	}
-	if linker.links[10].closed != 0 {
+	if linker.links[10].removed != 0 {
 		t.Fatal("failed flip disturbed the prior active link")
 	}
 	if _, exists := store.slots[0]; exists {
@@ -286,37 +299,37 @@ func TestEngineApplySurfacesLifecycleStatusFailureAfterCommit(t *testing.T) {
 	store := &lifecycleFakeStore{fakePolicyStore: newFakePolicyStore()}
 	linker := newFakeLinker(nil)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 
 	store.markErr = errors.New("injected status publication failure")
-	err := engine.Apply(context.Background(), testCandidate(20))
+	_, err := engine.Apply(context.Background(), testCandidate(20))
 	if err == nil || !strings.Contains(err.Error(), "status publication failure") {
 		t.Fatalf("lifecycle status error = %v, want wrapped publication failure", err)
 	}
 	if store.active != (activeConfiguration{Slot: 0, PolicyEpoch: 2}) {
 		t.Fatalf("committed config = %+v, want candidate despite status failure", store.active)
 	}
-	if linker.links[10].closed != 1 || linker.links[20].closed != 0 {
-		t.Fatalf("link lifecycle after status failure: old=%d new=%d", linker.links[10].closed, linker.links[20].closed)
+	if linker.links[10].removed != 1 || linker.links[20].removed != 0 {
+		t.Fatalf("link lifecycle after status failure: old=%d new=%d", linker.links[10].removed, linker.links[20].removed)
 	}
 }
 
-func TestEngineClosePublishesStoppingBeforeDetachingLinks(t *testing.T) {
+func TestEngineClosePublishesStoppingBeforeReleasingHandles(t *testing.T) {
 	sequence := make([]string, 0)
 	store := &lifecycleFakeStore{fakePolicyStore: newFakePolicyStore(&sequence)}
 	linker := newFakeLinker(&sequence)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 	sequence = sequence[:0]
 	if err := engine.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if stopping, detach := indexOf(sequence, "stopping"), indexOf(sequence, "close-link:10"); stopping < 0 || detach < 0 || stopping >= detach {
-		t.Fatalf("shutdown sequence = %v, want stopping before link detach", sequence)
+	if stopping, release := indexOf(sequence, "stopping"), indexOf(sequence, "close-link:10"); stopping < 0 || release < 0 || stopping >= release || linker.links[10].removed != 0 {
+		t.Fatalf("shutdown sequence = %v, want stopping before local release without removal", sequence)
 	}
 	if store.stopCalls != 1 {
 		t.Fatalf("stopping lifecycle publications = %d, want 1", store.stopCalls)
@@ -333,13 +346,14 @@ func TestEngineApplyRetriesDeferredSlotCleanupBeforeReuse(t *testing.T) {
 	store := newFakePolicyStore()
 	linker := newFakeLinker(nil)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 
 	store.waitErr = errors.New("packet readers did not quiesce")
-	if err := engine.Apply(context.Background(), testCandidate(20)); err != nil {
-		t.Fatalf("committed policy should survive deferred cleanup: %v", err)
+	result, err := engine.Apply(t.Context(), testCandidate(20))
+	if err != nil || result != (ApplyResult{Disposition: Committed, Epoch: 2, StateKnown: true, CleanupPending: true}) {
+		t.Fatalf("commit with deferred cleanup: %+v, %v", result, err)
 	}
 	if engine.pendingCleanup == nil || *engine.pendingCleanup != 1 {
 		t.Fatalf("pending cleanup = %v, want slot 1", engine.pendingCleanup)
@@ -348,8 +362,9 @@ func TestEngineApplyRetriesDeferredSlotCleanupBeforeReuse(t *testing.T) {
 
 	store.waitErr = nil
 	store.clearErr[1] = 1
-	if err := engine.Apply(context.Background(), testCandidate(20)); err == nil {
-		t.Fatal("expected slot cleanup retry to fail before candidate population")
+	result, err = engine.Apply(t.Context(), testCandidate(20))
+	if err == nil || result != (ApplyResult{Disposition: NotCommitted, Epoch: 2, StateKnown: true, CleanupPending: true}) {
+		t.Fatalf("blocked cleanup retry: %+v, %v", result, err)
 	}
 	if store.active != committed {
 		t.Fatalf("failed cleanup retry changed active config: %+v", store.active)
@@ -358,8 +373,9 @@ func TestEngineApplyRetriesDeferredSlotCleanupBeforeReuse(t *testing.T) {
 		t.Fatalf("pending cleanup lost after retry failure: %v", engine.pendingCleanup)
 	}
 
-	if err := engine.Apply(context.Background(), testCandidate(20)); err != nil {
-		t.Fatalf("apply after cleanup succeeds: %v", err)
+	result, err = engine.Apply(t.Context(), testCandidate(20))
+	if err != nil || result != (ApplyResult{Disposition: Unchanged, Epoch: 2, StateKnown: true}) {
+		t.Fatalf("apply after cleanup succeeds: %+v, %v", result, err)
 	}
 	if engine.pendingCleanup != nil {
 		t.Fatalf("pending cleanup remained after successful reuse: %v", engine.pendingCleanup)
@@ -376,7 +392,7 @@ func TestEngineUnchangedPolicyPreservesEpochAndMapContents(t *testing.T) {
 	desired.NodeIPs = append(desired.NodeIPs, netip.MustParseAddr("192.0.2.2"))
 	desired.Subjects = append(desired.Subjects, testPolicySet(20).Subjects...)
 	desired.Rules = append(desired.Rules, testPolicySet(20).Rules...)
-	if err := engine.Apply(t.Context(), testCandidateForSet(desired)); err != nil {
+	if _, err := engine.Apply(t.Context(), testCandidateForSet(desired)); err != nil {
 		t.Fatal(err)
 	}
 	committed := store.active
@@ -389,14 +405,14 @@ func TestEngineUnchangedPolicyPreservesEpochAndMapContents(t *testing.T) {
 	desired.Rules[0], desired.Rules[1] = desired.Rules[1], desired.Rules[0]
 	desired.Rules = append(desired.Rules, desired.Rules[0])
 	desired.Subjects[0].PodIPs = append(desired.Subjects[0].PodIPs, desired.Subjects[0].PodIPs[0])
-	if err := engine.Apply(t.Context(), testCandidateForSet(desired)); err != nil {
+	if _, err := engine.Apply(t.Context(), testCandidateForSet(desired)); err != nil {
 		t.Fatal(err)
 	}
 	if store.active != committed || len(store.calls) != 0 {
 		t.Fatalf("unchanged policy mutated maps: config=%+v calls=%v", store.active, store.calls)
 	}
 	desired.Rules[0].Port++
-	if err := engine.Apply(t.Context(), testCandidateForSet(desired)); err != nil {
+	if _, err := engine.Apply(t.Context(), testCandidateForSet(desired)); err != nil {
 		t.Fatal(err)
 	}
 	if store.active.PolicyEpoch != committed.PolicyEpoch+1 {
@@ -407,13 +423,13 @@ func TestEngineUnchangedPolicyPreservesEpochAndMapContents(t *testing.T) {
 func TestEngineUnchangedPolicyRetriesLifecyclePublication(t *testing.T) {
 	store := &lifecycleFakeStore{fakePolicyStore: newFakePolicyStore(), markErr: errors.New("status unavailable")}
 	engine := newEngineCore(store, newFakeLinker(nil), nil)
-	if err := engine.Apply(t.Context(), testCandidate(10)); err == nil {
+	if _, err := engine.Apply(t.Context(), testCandidate(10)); err == nil {
 		t.Fatal("expected lifecycle publication failure")
 	}
 	committed := store.active
 	store.calls = nil
 	store.markErr = nil
-	if err := engine.Apply(t.Context(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(t.Context(), testCandidate(10)); err != nil {
 		t.Fatal(err)
 	}
 	if store.active != committed || len(store.calls) != 0 || store.markCalls != 2 {
@@ -424,14 +440,14 @@ func TestEngineUnchangedPolicyRetriesLifecyclePublication(t *testing.T) {
 func TestEngineApplyDefersInactiveSlotCleanupFailure(t *testing.T) {
 	store := newFakePolicyStore()
 	engine := newEngineCore(store, newFakeLinker(nil), nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 
 	// Slot zero is the next candidate after the first commit. A failed clear
 	// must block population and remain scheduled for retry on the next apply.
 	store.clearErr[0] = 1
-	if err := engine.Apply(context.Background(), testCandidate(20)); err == nil || !strings.Contains(err.Error(), "clear inactive policy slot 0") {
+	if _, err := engine.Apply(context.Background(), testCandidate(20)); err == nil || !strings.Contains(err.Error(), "clear inactive policy slot 0") {
 		t.Fatalf("inactive-slot cleanup error = %v, want clear failure", err)
 	}
 	if engine.active != (activeConfiguration{Slot: 1, PolicyEpoch: 1}) {
@@ -444,7 +460,7 @@ func TestEngineApplyDefersInactiveSlotCleanupFailure(t *testing.T) {
 		t.Fatalf("slot cleanup failures = %d, want 1", engine.slotCleanupFailures)
 	}
 
-	if err := engine.Apply(context.Background(), testCandidate(20)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(20)); err != nil {
 		t.Fatalf("apply after deferred inactive-slot cleanup: %v", err)
 	}
 	if engine.pendingCleanup != nil {
@@ -457,7 +473,7 @@ func TestEngineApplyRejectsInvalidInputAndEpochWrapBeforeMutation(t *testing.T) 
 	engine := newEngineCore(store, newFakeLinker(nil), nil)
 	invalid := testPolicySet(10)
 	invalid.NodeIPs = nil
-	if err := engine.Apply(context.Background(), testCandidateForSet(invalid)); err == nil {
+	if _, err := engine.Apply(context.Background(), testCandidateForSet(invalid)); err == nil {
 		t.Fatal("expected invalid policy set to be rejected")
 	}
 	if len(store.calls) != 0 {
@@ -465,7 +481,7 @@ func TestEngineApplyRejectsInvalidInputAndEpochWrapBeforeMutation(t *testing.T) 
 	}
 
 	engine.active.PolicyEpoch = math.MaxUint64
-	if err := engine.Apply(context.Background(), testCandidate(10)); err == nil || !strings.Contains(err.Error(), "epoch exhausted") {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err == nil || !strings.Contains(err.Error(), "epoch exhausted") {
 		t.Fatalf("epoch exhaustion error = %v", err)
 	}
 	if len(store.calls) != 0 {
@@ -477,7 +493,7 @@ func TestEngineCloseIsIdempotentAndClosesOwnedResources(t *testing.T) {
 	store := newFakePolicyStore()
 	linker := newFakeLinker(nil)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	if err := engine.Close(); err != nil {
@@ -489,7 +505,7 @@ func TestEngineCloseIsIdempotentAndClosesOwnedResources(t *testing.T) {
 	if store.closed != 1 || linker.links[10].closed != 1 {
 		t.Fatalf("close counts: store=%d links=%d", store.closed, linker.links[10].closed)
 	}
-	if err := engine.Apply(context.Background(), testCandidate(10)); err == nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err == nil {
 		t.Fatal("apply after close should fail")
 	}
 }
@@ -498,16 +514,16 @@ func TestEngineApplyRetriesCleanupOfPartialAttachBeforeNextCandidate(t *testing.
 	store := newFakePolicyStore()
 	linker := newFakeLinker(nil)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 
-	partial := &retryingFakeCloser{failures: 1}
+	partial := &retryingFakeLink{failures: 1}
 	linker.attachErr[20] = errors.New("ingress attach failed")
 	linker.partialLinks[20] = partial
-	err := engine.Apply(context.Background(), testCandidate(20))
-	if err == nil || !strings.Contains(err.Error(), "ingress attach failed") {
-		t.Fatalf("partial attach error = %v", err)
+	result, err := engine.Apply(t.Context(), testCandidate(20))
+	if !errors.Is(err, linker.attachErr[20]) || result != (ApplyResult{Disposition: NotCommitted, Epoch: 1, StateKnown: true, CleanupPending: true}) {
+		t.Fatalf("partial attach: %+v, %v", result, err)
 	}
 	if partial.attempts != 1 || len(engine.orphanLinks[20]) != 1 {
 		t.Fatalf("partial attach cleanup attempts=%d orphans=%v", partial.attempts, engine.orphanLinks)
@@ -518,7 +534,7 @@ func TestEngineApplyRetriesCleanupOfPartialAttachBeforeNextCandidate(t *testing.
 
 	delete(linker.attachErr, 20)
 	delete(linker.partialLinks, 20)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("apply after partial-link cleanup recovers: %v", err)
 	}
 	if partial.attempts != 2 || len(engine.orphanLinks) != 0 {
@@ -526,18 +542,19 @@ func TestEngineApplyRetriesCleanupOfPartialAttachBeforeNextCandidate(t *testing.
 	}
 }
 
-func TestEngineReattachesAfterRemovedLinkCloseFailure(t *testing.T) {
+func TestEngineReattachesAfterLinkRemovalFailure(t *testing.T) {
 	store := newFakePolicyStore()
 	linker := newFakeLinker(nil)
 	engine := newEngineCore(store, linker, nil)
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("initial apply: %v", err)
 	}
 	oldLink := linker.links[10]
-	oldLink.closeErr = errors.New("injected detach failure")
+	oldLink.removeErr = errors.New("injected detach failure")
 
-	if err := engine.Apply(context.Background(), testCandidate(20)); err != nil {
-		t.Fatalf("remove cgroup with deferred detach: %v", err)
+	result, err := engine.Apply(t.Context(), testCandidate(20))
+	if err != nil || result != (ApplyResult{Disposition: Committed, Epoch: 2, StateKnown: true, CleanupPending: true}) {
+		t.Fatalf("remove cgroup with deferred detach: %+v, %v", result, err)
 	}
 	if _, exists := engine.links[10]; exists {
 		t.Fatal("removed cgroup link remained eligible for reuse")
@@ -546,15 +563,37 @@ func TestEngineReattachesAfterRemovedLinkCloseFailure(t *testing.T) {
 		t.Fatalf("orphaned links for cgroup 10 = %v, want one", engine.orphanLinks[10])
 	}
 
-	oldLink.closeErr = nil
-	if err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
+	oldLink.removeErr = nil
+	if _, err := engine.Apply(context.Background(), testCandidate(10)); err != nil {
 		t.Fatalf("re-add cgroup after detach retry: %v", err)
 	}
 	if linker.links[10] == oldLink {
 		t.Fatal("re-added cgroup reused a link pair that had failed to detach")
 	}
-	if oldLink.closed != 2 || len(engine.orphanLinks) != 0 {
-		t.Fatalf("old link close attempts=%d, remaining orphans=%v", oldLink.closed, engine.orphanLinks)
+	if oldLink.removed != 2 || len(engine.orphanLinks) != 0 {
+		t.Fatalf("old link removal attempts=%d, remaining orphans=%v", oldLink.removed, engine.orphanLinks)
+	}
+}
+
+func TestEngineCloseReleasesOrphansWithoutRetryingRemoval(t *testing.T) {
+	store := newFakePolicyStore()
+	linker := newFakeLinker(nil)
+	engine := newEngineCore(store, linker, nil)
+	store.flipErr = errors.New("flip failed")
+	store.populateHook = func() { store.clearErr[1] = 1 }
+	if got, err := engine.Apply(t.Context(), testCandidate(10)); !errors.Is(err, store.flipErr) || got != (ApplyResult{StateKnown: true, CleanupPending: true}) {
+		t.Fatalf("failed first commit with outstanding slot cleanup = %+v, %v", got, err)
+	}
+	partial := &fakeLink{removeErr: errors.New("cannot remove pin")}
+	linker.attachErr[20] = errors.New("attach failed")
+	linker.partialLinks[20] = partial
+	store.populateHook = nil
+	got, err := engine.Apply(t.Context(), testCandidate(20))
+	if !errors.Is(err, partial.removeErr) || !errors.Is(err, linker.attachErr[20]) || !got.CleanupPending || got.Active() {
+		t.Fatalf("partial attach with outstanding link cleanup = %+v, %v", got, err)
+	}
+	if err := engine.Close(); err != nil || partial.removed != 1 || partial.closed != 1 {
+		t.Fatalf("close retried removal or lost a handle: %+v, %v", partial, err)
 	}
 }
 
@@ -581,7 +620,7 @@ func TestEngineCloseRetriesStoreCloseFailure(t *testing.T) {
 	}
 }
 
-type retryingFakeCloser struct {
+type retryingFakeLink struct {
 	attempts int
 	failures int
 }
@@ -594,36 +633,43 @@ type lifecycleFakeStore struct {
 	stopCalls int
 }
 
-func TestPolicyEpochObserverSeesCommittedFlipEvenWhenStatusFails(t *testing.T) {
-	statusErr := errors.New("status publication failed")
-	store := &lifecycleFakeStore{fakePolicyStore: newFakePolicyStore(), markErr: statusErr}
-	engine := newEngineCore(store, newFakeLinker(nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
-	lastCommitted := uint64(0)
-	var observedNoop bool
-	observe := func(epoch uint64, flip func() error) error {
-		if flip != nil {
-			if err := flip(); err != nil {
-				return err
-			}
-			lastCommitted = epoch
-		} else {
-			observedNoop = epoch == lastCommitted
+type recordingMetadata struct {
+	store *fakePolicyStore
+}
+
+func (m recordingMetadata) Lock()   { m.store.record("lock") }
+func (m recordingMetadata) Unlock() { m.store.record("unlock") }
+func (m recordingMetadata) Publish(epoch uint64, disposition Disposition) {
+	m.store.record(disposition.String() + ":" + uintString(epoch))
+}
+
+func TestEnginePublicationBarrierAndDisposition(t *testing.T) {
+	store := &lifecycleFakeStore{fakePolicyStore: newFakePolicyStore(), markErr: errors.New("status unavailable")}
+	engine := newEngineCore(store, newFakeLinker(nil), nil)
+	metadata := recordingMetadata{store.fakePolicyStore}
+	check := func(id uint64, want ApplyResult, wantErr error, calls ...string) {
+		t.Helper()
+		store.calls = nil
+		got, err := engine.ApplyWithMetadata(t.Context(), testCandidate(id), metadata)
+		if got != want || !errors.Is(err, wantErr) || store.active.PolicyEpoch != want.Epoch {
+			t.Fatalf("apply %d = %+v, %v (active %+v), want %+v, %v", id, got, err, store.active, want, wantErr)
 		}
-		if store.active.PolicyEpoch != epoch {
-			t.Errorf("observed epoch %d, kernel store contains %d", epoch, store.active.PolicyEpoch)
+		if !slices.Equal(store.calls, calls) {
+			t.Fatalf("apply %d calls = %v, want %v", id, store.calls, calls)
 		}
-		return nil
 	}
-	if err := engine.ApplyWithPolicyEpoch(t.Context(), testCandidate(10), observe); !errors.Is(err, statusErr) || lastCommitted != 1 {
-		t.Fatalf("apply returned %v with committed epoch %d", err, lastCommitted)
-	}
+	check(10, ApplyResult{Disposition: Committed, Epoch: 1, StateKnown: true}, store.markErr,
+		"clear:1", "populate:1", "lock", "flip:1", "committed:1", "unlock", "quiescent:0", "clear:0")
+	check(10, ApplyResult{Disposition: Unchanged, Epoch: 1, StateKnown: true}, store.markErr,
+		"lock", "unchanged:1", "unlock")
 	store.markErr = nil
-	if err := engine.ApplyWithPolicyEpoch(t.Context(), testCandidate(10), observe); err != nil || !observedNoop {
-		t.Fatalf("no-op retry returned %v, observed=%t", err, observedNoop)
-	}
+	check(10, ApplyResult{Disposition: Unchanged, Epoch: 1, StateKnown: true}, nil,
+		"lock", "unchanged:1", "unlock")
 	store.flipErr = errors.New("injected flip failure")
-	if err := engine.ApplyWithPolicyEpoch(t.Context(), testCandidate(20), observe); !errors.Is(err, store.flipErr) || lastCommitted != 1 {
-		t.Fatalf("failed flip returned %v with committed epoch %d", err, lastCommitted)
+	check(20, ApplyResult{Disposition: NotCommitted, Epoch: 1, StateKnown: true}, store.flipErr,
+		"clear:0", "populate:0", "lock", "flip:0", "unlock", "clear:0")
+	if store.markCalls != 3 {
+		t.Fatalf("lifecycle publications = %d, want 3", store.markCalls)
 	}
 }
 
@@ -638,7 +684,9 @@ func (s *lifecycleFakeStore) MarkStopping() error {
 	return s.stopErr
 }
 
-func (c *retryingFakeCloser) Close() error {
+func (c *retryingFakeLink) Close() error { return nil }
+
+func (c *retryingFakeLink) Remove() error {
 	c.attempts++
 	if c.attempts <= c.failures {
 		return errors.New("injected close failure")

@@ -145,7 +145,7 @@ func TestPhase5ReferenceFixtureApply(t *testing.T) {
 	for warmup := 0; warmup < 2; warmup++ {
 		changeSnapshot(warmup)
 		warmupContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := engine.Apply(warmupContext, Candidate{Policy: policySet, Owners: owners})
+		_, err := engine.Apply(warmupContext, Candidate{Policy: policySet, Owners: owners})
 		cancel()
 		if err != nil {
 			t.Fatalf("warm-up reference apply %d: %v", warmup+1, err)
@@ -166,7 +166,7 @@ func TestPhase5ReferenceFixtureApply(t *testing.T) {
 		changeSnapshot(sample)
 		applyContext, applyCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		started := time.Now()
-		err := engine.Apply(applyContext, Candidate{Policy: policySet, Owners: owners})
+		_, err := engine.Apply(applyContext, Candidate{Policy: policySet, Owners: owners})
 		duration := time.Since(started)
 		applyCancel()
 		if err != nil {
@@ -320,7 +320,7 @@ func TestPhase5FlowAccounting(t *testing.T) {
 	for id, path := range cgroupPaths {
 		owners[id] = testCgroupOwner(t, path)
 	}
-	if err := engine.Apply(context.Background(), Candidate{Policy: flowPolicy, Owners: owners}); err != nil {
+	if _, err := engine.Apply(context.Background(), Candidate{Policy: flowPolicy, Owners: owners}); err != nil {
 		t.Fatalf("apply flow-accounting policy: %v", err)
 	}
 
@@ -382,7 +382,7 @@ func TestPhase5FlowAccounting(t *testing.T) {
 		_ = warmupLoop.Wait()
 	}
 	time.Sleep(time.Second)
-	if err := engine.Apply(context.Background(), Candidate{Policy: flowPolicy, Owners: owners}); err != nil {
+	if _, err := engine.Apply(context.Background(), Candidate{Policy: flowPolicy, Owners: owners}); err != nil {
 		t.Fatalf("refresh flow-accounting policy after warm-up: %v", err)
 	}
 	before, err := engine.MetricsSnapshot(context.Background())

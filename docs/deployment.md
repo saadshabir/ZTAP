@@ -469,7 +469,8 @@ retain the committed policy when the controller is unavailable.
 | `starting` | 503 | Initial synchronization or first apply has not completed |
 | `dry_run` | 503 | Compilation succeeded without changing kernel state |
 | `quarantined` | 503 | At least one local subject has a quarantined direction |
-| `apply_error` | 503 | Compilation or application failed; inspect logs |
+| `apply_error` | 503 | The agent could not validate or publish the proposal. Previously committed enforcement remains active. |
+| `status_error` | 503 | The policy is active, but the agent could not publish its enforcing lifecycle status. |
 | `stopping` | 503 | Graceful shutdown has begun |
 | `ok` | 200 | A snapshot is applied with no local quarantine |
 
@@ -484,8 +485,21 @@ program generation, and
 `ztap_last_successful_reconciliation_timestamp_seconds` reports this controller's
 last successful apply separately from the recovered policy epoch.
 `ztap_policy_reconciliations_total` counts attempts with a `result` label of
-`success`, `rejected`, or `error`; `ztap_policy_reconcile_duration_seconds` measures
-compile-and-apply duration, excluding API list latency and debounce.
+`success`, `rejected`, or `error`. `ztap_policy_reconcile_duration_seconds`
+measures compile-and-apply duration, excluding API list latency and debounce.
+
+For live reconciliations, `ztap_policy_reconciliation_dispositions_total`
+counts kernel outcomes separately. The `disposition` label and log field
+use `committed` for a new epoch, `unchanged` for an accepted match, and
+`not_committed` for an unsuccessful proposal. Dry runs skip this counter.
+When a lifecycle write fails, the attempt counts as an error even though
+the policy gauges and classification timing reflect the active candidate.
+The last successful reconciliation timestamp stays unchanged.
+
+`ztap_policy_cleanup_pending` is 1 while a retired slot or obsolete link
+needs cleanup. This includes cleanup after recovery or a failed proposal.
+The engine retries before accepting the next snapshot. Deferred cleanup
+alone leaves a successful commit and its readiness intact.
 
 ## Live flow diagnostics
 
@@ -602,10 +616,13 @@ after applying an empty snapshot, which leaves ordinary workloads unisolated.
   mode as a workaround.
 - `ImagePullBackOff`: check that the image is reachable by every node and
   that the source manifest's local placeholder has been replaced.
-- `apply_error` or unresolved running containers: inspect logs and
-  `ztap_unresolved_running_containers`; verify the containerd identity and
-  cgroup path. Previously classified cgroups retain the last applied state
-  after an apply failure, while an unobserved replacement can remain unlinked.
+- For `apply_error` or unresolved containers, inspect logs and
+  `ztap_unresolved_running_containers`. Verify the containerd identity and
+  cgroup path. The previous policy remains active.
+- For `status_error`, inspect the lifecycle write error and the logged
+  `disposition`, `policy_epoch` and `cleanup_pending`. An identical retry
+  republishes status without advancing the epoch. A startup failure can
+  restart the agent while the pinned policy continues enforcing.
 - Agent or reader lock already held: stop the other process using that
   node's run directory. Locks are released automatically after a crash;
   deleting a live lock file can allow competing owners.

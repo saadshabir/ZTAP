@@ -69,7 +69,7 @@ func TestProductionGuardOwnerHelper(t *testing.T) {
 		}
 	}()
 	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{id}}
-	if err := engine.Apply(ctx, Candidate{Policy: set, Owners: cgroupOwners(t, known)}); err != nil {
+	if _, err := engine.Apply(ctx, Candidate{Policy: set, Owners: cgroupOwners(t, known)}); err != nil {
 		t.Fatal(err)
 	}
 	ready := os.NewFile(3, "guard ready")
@@ -96,7 +96,7 @@ func TestLinuxGuardCompatibleUpgradeCheckpointRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{knownID}}
-			if err := engine.Apply(t.Context(), Candidate{Owners: cgroupOwners(t, known), Policy: set}); err != nil {
+			if _, err := engine.Apply(t.Context(), Candidate{Owners: cgroupOwners(t, known), Policy: set}); err != nil {
 				t.Fatal(err)
 			}
 			original, err := engine.store.programGeneration()
@@ -195,11 +195,11 @@ func TestLinuxGuardRejectsIncompleteCandidateBeforeCommit(t *testing.T) {
 		"missing owner":        {Policy: classified},
 		"wrong device":         {Policy: classified, Owners: map[uint64]WorkloadIdentity{id: wrong}},
 	} {
-		if err := engine.Apply(t.Context(), candidate); err == nil || engine.active.PolicyEpoch != 0 || len(engine.links) != 0 {
+		if _, err := engine.Apply(t.Context(), candidate); err == nil || engine.active.PolicyEpoch != 0 || len(engine.links) != 0 {
 			t.Fatalf("%s: epoch=%d links=%d err=%v", name, engine.active.PolicyEpoch, len(engine.links), err)
 		}
 	}
-	if err := engine.Apply(t.Context(), Candidate{Policy: classified, Owners: map[uint64]WorkloadIdentity{id: owner}}); err != nil {
+	if _, err := engine.Apply(t.Context(), Candidate{Policy: classified, Owners: map[uint64]WorkloadIdentity{id: owner}}); err != nil {
 		t.Fatalf("valid retry: %v", err)
 	}
 }
@@ -218,7 +218,7 @@ func TestLinuxGuardRestartFailuresKeepProgramRegistryBounded(t *testing.T) {
 	}
 	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{id},
 		Subjects: []policy.Subject{{CgroupID: id, Isolated: policy.DirectionIngress}}}
-	if err := engine.Apply(t.Context(), Candidate{Policy: set, Owners: cgroupOwners(t, workload)}); err != nil {
+	if _, err := engine.Apply(t.Context(), Candidate{Policy: set, Owners: cgroupOwners(t, workload)}); err != nil {
 		t.Fatal(err)
 	}
 	generationSize := len(engine.store.collection.Programs)
@@ -372,7 +372,7 @@ func TestLinuxProductionGuardBlocksNewWorkloadsAcrossOwnerLoss(t *testing.T) {
 				}
 			}
 			set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{knownID, unknownID}}
-			if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, known, unknown)}); err != nil {
+			if _, err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, known, unknown)}); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(400 * time.Millisecond)

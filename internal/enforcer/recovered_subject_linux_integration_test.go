@@ -29,7 +29,7 @@ func TestLinuxRecoveryPreservesLiveSubjectDuringIdentityUncertainty(t *testing.T
 	port := uint16(listener.LocalAddr().(*net.UDPAddr).Port)
 	set := restartProofPolicy(id, port, port)
 	set.ClassifiedCgroups = []uint64{id}
-	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	key := bpfConnectionKey{CgroupID: id, PolicyEpoch: 1, SourcePort: 12345, DestinationPort: port, Protocol: policy.ProtocolUDP}
@@ -53,7 +53,7 @@ func TestLinuxRecoveryPreservesLiveSubjectDuringIdentityUncertainty(t *testing.T
 		"missing owner on no-op": {Policy: set},
 		"changed owner on no-op": {Policy: set, Owners: map[uint64]WorkloadIdentity{id: wrong}},
 	} {
-		if err := replacement.Apply(t.Context(), candidate); !errors.Is(err, ErrIdentityUncertain) {
+		if _, err := replacement.Apply(t.Context(), candidate); !errors.Is(err, ErrIdentityUncertain) {
 			t.Fatalf("%s: expected identity uncertainty, got %v", state, err)
 		}
 		if replacement.active.PolicyEpoch != 1 {
@@ -75,19 +75,19 @@ func TestLinuxRecoveryPreservesLiveSubjectDuringIdentityUncertainty(t *testing.T
 			}
 		}
 	}
-	if err := replacement.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := replacement.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	if replacement.active.PolicyEpoch != 1 {
 		t.Fatal("unchanged resolved identity invalidated reply epoch")
 	}
 	unisolated.ClassifiedCgroups = []uint64{id}
-	if err := replacement.Apply(context.Background(), Candidate{Policy: unisolated, Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := replacement.Apply(context.Background(), Candidate{Policy: unisolated, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	// A classified workload with no subject links still requires live
 	// ownership evidence before it can disappear from the active slot.
-	if err := replacement.Apply(t.Context(), Candidate{Policy: policy.PolicySet{NodeIPs: set.NodeIPs}}); !errors.Is(err, ErrIdentityUncertain) || replacement.active.PolicyEpoch != 2 {
+	if _, err := replacement.Apply(t.Context(), Candidate{Policy: policy.PolicySet{NodeIPs: set.NodeIPs}}); !errors.Is(err, ErrIdentityUncertain) || replacement.active.PolicyEpoch != 2 {
 		t.Fatalf("omitted live classification: epoch=%d, err=%v", replacement.active.PolicyEpoch, err)
 	}
 	for direction := range 2 {
@@ -110,7 +110,7 @@ func TestLinuxRecoveryRejectsForeignMapWithoutRemovingProtection(t *testing.T) {
 	defer func() { _ = engine.Close() }()
 	allowed, denied := listenEngineTestUDP(t), listenEngineTestUDP(t)
 	port := uint16(allowed.LocalAddr().(*net.UDPAddr).Port)
-	if err := engine.Apply(context.Background(), Candidate{Policy: restartProofPolicy(id, port, port), Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := engine.Apply(context.Background(), Candidate{Policy: restartProofPolicy(id, port, port), Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	original, err := engine.store.maps["subject_state"].Clone()
@@ -161,7 +161,7 @@ func TestLinuxRecoveryAllowsConfirmedCgroupReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := Candidate{Policy: restartProofPolicy(oldID, 1, 1), Owners: cgroupOwners(t, cgroup)}
-	if err := engine.Apply(context.Background(), stale); err != nil {
+	if _, err := engine.Apply(context.Background(), stale); err != nil {
 		t.Fatal(err)
 	}
 	if err := engine.Close(); err != nil {
@@ -182,11 +182,11 @@ func TestLinuxRecoveryAllowsConfirmedCgroupReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = replacement.Close() }()
-	if err := replacement.Apply(t.Context(), stale); !errors.Is(err, ErrIdentityUncertain) || replacement.active.PolicyEpoch != 1 {
+	if _, err := replacement.Apply(t.Context(), stale); !errors.Is(err, ErrIdentityUncertain) || replacement.active.PolicyEpoch != 1 {
 		t.Fatalf("accepted stale owner after cgroup replacement: epoch=%d, err=%v", replacement.active.PolicyEpoch, err)
 	}
 	set := restartProofPolicy(newID, 1, 1)
-	if err := replacement.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup)}); err != nil {
+	if _, err := replacement.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatalf("kernel-confirmed disappearance prevented replacement: %v", err)
 	}
 	if replacement.active.PolicyEpoch != 2 {
