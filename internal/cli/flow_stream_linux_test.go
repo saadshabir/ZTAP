@@ -3,12 +3,13 @@ package cli
 import (
 	"context"
 	"errors"
-	"github.com/saadshabir/ZTAP/internal/flow"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/saadshabir/ZTAP/internal/flow"
 )
 
 func TestStreamFlowsRejectsCanceledContextBeforeLockOrPinnedMapOpen(t *testing.T) {

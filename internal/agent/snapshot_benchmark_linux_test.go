@@ -31,17 +31,23 @@ func BenchmarkNativeSnapshotReconciliation(b *testing.B) {
 	for _, scenario := range []string{"unchanged", "policy-change", "pod-churn", "selectors"} {
 		b.Run(scenario, func(b *testing.B) {
 			root := b.TempDir()
-			indexers := make([]cache.Indexer, 4)
-			for i := range indexers {
-				indexers[i] = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			newIndex := func() cache.Indexer {
+				return cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 			}
-			add := func(i int, obj any) {
-				if err := indexers[i].Add(obj); err != nil {
+			policiesIndex, podsIndex, namespacesIndex, nodesIndex := newIndex(), newIndex(), newIndex(), newIndex()
+			stores := snapshotListers{
+				policies:   networkinglisters.NewNetworkPolicyLister(policiesIndex),
+				pods:       corelisters.NewPodLister(podsIndex),
+				namespaces: corelisters.NewNamespaceLister(namespacesIndex),
+				nodes:      corelisters.NewNodeLister(nodesIndex),
+			}
+			add := func(index cache.Indexer, obj any) {
+				if err := index.Add(obj); err != nil {
 					b.Fatal(err)
 				}
 			}
-			add(3, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.1"}}}})
-			add(2, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "benchmark"}}})
+			add(nodesIndex, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.1"}}}})
+			add(namespacesIndex, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "benchmark"}}})
 			var changingPod *corev1.Pod
 			for i := 0; i < 250; i++ {
 				uid := fmt.Sprintf("00000000-0000-0000-0000-%012d", i)
@@ -72,7 +78,7 @@ func BenchmarkNativeSnapshotReconciliation(b *testing.B) {
 						}},
 					},
 				}
-				add(1, pod)
+				add(podsIndex, pod)
 				changingPod = pod
 			}
 			port := intstr.FromInt(10000)
@@ -101,13 +107,13 @@ func BenchmarkNativeSnapshotReconciliation(b *testing.B) {
 						Egress:      []networkingv1.NetworkPolicyEgressRule{{To: peers, Ports: []networkingv1.NetworkPolicyPort{{Port: &port}}}},
 					},
 				}
-				add(0, p)
+				add(policiesIndex, p)
 				changingPolicy = p
 			}
 			resolver := node.NewResolver(root)
 			ctx := context.Background()
 			reconcile := func() {
-				policies, input, _, err := nativePolicySnapshot("node-a", snapshotListers{policies: networkinglisters.NewNetworkPolicyLister(indexers[0]), pods: corelisters.NewPodLister(indexers[1]), namespaces: corelisters.NewNamespaceLister(indexers[2]), nodes: corelisters.NewNodeLister(indexers[3])}, resolver)
+				policies, input, _, err := nativePolicySnapshot("node-a", stores, resolver)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -127,12 +133,12 @@ func BenchmarkNativeSnapshotReconciliation(b *testing.B) {
 					p := changingPolicy.DeepCopy()
 					p.Generation = int64(i + 2)
 					p.Spec.Egress[0].To[0].IPBlock.CIDR = fmt.Sprintf("203.0.113.%d/32", i%2+1)
-					add(0, p)
+					add(policiesIndex, p)
 				}
 				if scenario == "pod-churn" {
 					p := changingPod.DeepCopy()
 					p.Status.PodIP = fmt.Sprintf("10.1.0.%d", i%2+1)
-					add(1, p)
+					add(podsIndex, p)
 				}
 				reconcile()
 			}

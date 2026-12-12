@@ -10,7 +10,7 @@ each failure. Record any intentional change to these observations separately.
 
 | State | Authority and lifetime |
 | --- | --- |
-| Desired policy and workload facts | Kubernetes supplies NetworkPolicies, Pods, Namespaces and the local Node. [Informers](../internal/agent/agent_linux.go) supply a synchronized local view. Separate cache reads can span resource versions. Events request a full reconciliation. |
+| Desired policy and workload facts | Kubernetes supplies NetworkPolicies, Pods, Namespaces and the local Node. [Informers](../internal/agent/informers_linux.go) supply a synchronized local view. Separate cache reads can span resource versions. Events request a full reconciliation. |
 | Bootstrap | [Node initializer](../internal/node/bootstrap_linux.go) writes the last verified record in the shared run directory. The agent authenticates its own cgroup at startup. |
 | Resolved workloads | The [resolver](../internal/node/resolution_linux.go) returns compiler facts and a fresh map of complete runtime identities from one pass. Only the reconciliation loop uses the lookup cache. Later resolutions cannot change earlier snapshots. |
 | Proposed enforcement | The [compiler](../internal/policy/compiler.go) owns subject isolation, quarantine, IPs, rules and diagnostics. [Reconciliation](../internal/enforcer/native_engine.go) adds classifications and passes the policy and owners together as one [candidate](../internal/enforcer/engine.go). Diagnostics stay with the agent. |
@@ -123,6 +123,13 @@ updates and cleanup run outside the lock.
 | Lifecycle publication fails after the flip | Return an error with the new set committed. An identical retry republishes status without another flip. |
 | Retired readers remain or clearing fails | Defer slot cleanup. Successful publication stands. Wait for quiescence before reuse. |
 
+[Agent startup](../internal/agent/agent_linux.go) binds each informer to its
+typed lister once. [Snapshots](../internal/agent/snapshot_linux.go) read only
+these caches and local filesystem facts. The [loop](../internal/agent/reconcile_linux.go)
+logs `transient_resolution=true` for selected running containers whose exact
+scope is missing. Malformed identities, unsupported runtimes and inaccessible
+paths require corrected inputs. This classification leaves scheduling intact.
+
 The first reconciliation exits on ordinary errors. Uncertain committed
 identity retries even at startup. Later failures clear readiness and retry
 with backoff from one second to one minute without requiring another event.
@@ -156,4 +163,4 @@ exercise actual kernel objects and cluster continuity separately.
 | Identical and classification-only sets, interrupted slots, flip and lifecycle failures | [Recovered engine](../internal/enforcer/recovery_test.go), [transaction ordering](../internal/enforcer/engine_core_test.go) |
 | Publication, flow identity and operator-visible state | [Kernel decisions after status failure](../internal/enforcer/engine_linux_integration_test.go), [attribution barrier](../internal/agent/flow_attribution_linux_test.go), [readiness and metrics](../internal/agent/agent_linux_test.go) |
 | Guarded versus unguarded candidates and interrupted upgrades | [Guard precondition](../internal/enforcer/engine_linux_test.go), [privileged checkpoint recovery](../internal/enforcer/guard_linux_integration_test.go) |
-| Accepted and rejected policies, quarantine and capacity | [Offline inputs](../internal/policy/native_test.go), [compiler](../internal/policy/compiler_test.go) |
+| Accepted and rejected policies, quarantine and capacity | [Offline and live agreement](../internal/policy/differential_test.go), [offline inputs](../internal/policy/native_test.go), [compiler](../internal/policy/compiler_test.go) |
