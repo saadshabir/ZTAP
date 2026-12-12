@@ -119,12 +119,9 @@ func runNativeKubernetesAgent(ctx context.Context, client nativeKubernetesClient
 			}
 		}
 		linuxEngine, err = enforcer.NewLinuxEngine(ctx, enforcer.LinuxEngineOptions{
-			CgroupRoot:        options.CgroupRoot,
-			BPFFSRoot:         options.BPFFSRoot,
-			ResolveCgroupPath: resolver.ResolveCgroupPath,
-			ResolveIdentity:   resolver.ResolveWorkloadIdentity,
-			ValidateIdentity:  resolver.ValidateWorkloadIdentity,
-			Guard:             guard,
+			CgroupRoot: options.CgroupRoot,
+			BPFFSRoot:  options.BPFFSRoot,
+			Guard:      guard,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -464,31 +461,31 @@ func drainNativeAgentDirty(dirty <-chan struct{}) {
 	}
 }
 
-func nativePolicySnapshot(nodeName string, policyLister networkinglisters.NetworkPolicyLister, podLister corelisters.PodLister, namespaceLister corelisters.NamespaceLister, nodeLister corelisters.NodeLister, resolver *k8sSubjectResolver) ([]policy.NativeNetworkPolicy, policy.ResolutionInput, nativeSnapshotTelemetry, error) {
+func nativePolicySnapshot(nodeName string, policyLister networkinglisters.NetworkPolicyLister, podLister corelisters.PodLister, namespaceLister corelisters.NamespaceLister, nodeLister corelisters.NodeLister, resolver *k8sSubjectResolver) ([]policy.NativeNetworkPolicy, enforcer.ResolutionSnapshot, nativeSnapshotTelemetry, error) {
 	if resolver == nil {
-		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, errors.New("native policy snapshot resolver is required")
+		return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, errors.New("native policy snapshot resolver is required")
 	}
 	node, err := nodeLister.Get(nodeName)
 	if err != nil {
-		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, fmt.Errorf("get local node %q: %w", nodeName, err)
+		return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, fmt.Errorf("get local node %q: %w", nodeName, err)
 	}
 	namespaces, err := namespaceLister.List(labels.Everything())
 	if err != nil {
-		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, fmt.Errorf("list namespaces: %w", err)
+		return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, fmt.Errorf("list namespaces: %w", err)
 	}
 	pods, err := podLister.List(labels.Everything())
 	if err != nil {
-		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, fmt.Errorf("list pods: %w", err)
+		return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, fmt.Errorf("list pods: %w", err)
 	}
 	objects, err := policyLister.List(labels.Everything())
 	if err != nil {
-		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, fmt.Errorf("list network policies: %w", err)
+		return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, fmt.Errorf("list network policies: %w", err)
 	}
 	nativePolicies := make([]policy.NativeNetworkPolicy, 0, len(objects))
 	for _, object := range objects {
 		native, err := nativeNetworkPolicyFromKube(object)
 		if err != nil {
-			return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, err
+			return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, err
 		}
 		nativePolicies = append(nativePolicies, native)
 	}
@@ -501,11 +498,11 @@ func nativePolicySnapshot(nodeName string, policyLister networkinglisters.Networ
 	})
 
 	if err := validatePacketSocketIsolation(pods); err != nil {
-		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, err
+		return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, err
 	}
 	input, err := resolver.buildResolutionSnapshot(nodeName, node, namespaces, pods)
 	if err != nil {
-		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, fmt.Errorf("build Kubernetes resolution snapshot: %w", err)
+		return nil, enforcer.ResolutionSnapshot{}, nativeSnapshotTelemetry{}, fmt.Errorf("build Kubernetes resolution snapshot: %w", err)
 	}
 	observedAt, unresolved := resolver.classificationObservations()
 	return nativePolicies, input, nativeSnapshotTelemetry{
@@ -660,7 +657,7 @@ func logNativeReconcileFailure(options NativeAgentOptions, operationID string, o
 
 type nativeDryRunEngine struct{}
 
-func (nativeDryRunEngine) Apply(ctx context.Context, _ policy.PolicySet) error {
+func (nativeDryRunEngine) Apply(ctx context.Context, _ enforcer.Candidate) error {
 	if ctx == nil {
 		return errors.New("dry-run engine context is nil")
 	}

@@ -10,8 +10,6 @@ import (
 	"slices"
 	"sync"
 	"time"
-
-	"github.com/saadshabir/ZTAP/internal/policy"
 )
 
 const slotQuiescenceTimeout = 5 * time.Second
@@ -24,14 +22,14 @@ type activeConfiguration struct {
 type enginePolicyStore interface {
 	ClearSlot(uint32) error
 	// PopulateSlot accepts a normalized snapshot encoded for slot zero.
-	PopulateSlot(context.Context, uint32, encodedPolicySet) error
+	PopulateSlot(context.Context, uint32, encodedPolicySet, map[uint64]WorkloadIdentity) error
 	Flip(activeConfiguration) error
 	WaitQuiescent(context.Context, uint32) error
 	Close() error
 }
 
 type subjectLinker interface {
-	Attach(context.Context, uint64) (io.Closer, error)
+	Attach(context.Context, WorkloadIdentity) (io.Closer, error)
 }
 
 type engineCore struct {
@@ -75,14 +73,14 @@ func (e *engineCore) ClassifiedCgroups() []uint64 {
 	return ids
 }
 
-func (e *engineCore) Apply(ctx context.Context, desired policy.PolicySet) error {
+func (e *engineCore) Apply(ctx context.Context, desired Candidate) error {
 	return e.ApplyWithPolicyEpoch(ctx, desired, nil)
 }
 
 // ApplyWithPolicyEpoch lets a caller publish metadata atomically with the
 // slot flip. The callback must call and return commit's result. A nil commit
 // means the validated snapshot already matches the active policy epoch.
-func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired policy.PolicySet, publish func(epoch uint64, commit func() error) error) error {
+func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired Candidate, publish func(epoch uint64, commit func() error) error) error {
 	if ctx == nil {
 		return errors.New("apply context is nil")
 	}
@@ -92,7 +90,7 @@ func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired policy.Po
 	// Normalize once for comparison, identity validation, and population.
 	// Keep these keys encoded for slot zero so equality is independent of the
 	// active slot, including when the committed contents came from recovery.
-	encoded, err := encodePolicySet(0, desired)
+	encoded, err := encodePolicySet(0, desired.Policy)
 	if err != nil {
 		return err
 	}
@@ -107,9 +105,9 @@ func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired policy.Po
 	// Identity uncertainty rejects the whole transaction, including the no-op
 	// path. A synchronized informer cache may still omit a live container.
 	if validator, ok := e.store.(interface {
-		ValidateCandidate(context.Context, encodedPolicySet) error
+		ValidateCandidate(context.Context, Candidate) error
 	}); ok {
-		if err := validator.ValidateCandidate(ctx, encoded); err != nil {
+		if err := validator.ValidateCandidate(ctx, desired); err != nil {
 			return fmt.Errorf("preserve committed enforcement: %w", err)
 		}
 	}
@@ -158,7 +156,7 @@ func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired policy.Po
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := e.store.PopulateSlot(ctx, candidate.Slot, encoded); err != nil {
+	if err := e.store.PopulateSlot(ctx, candidate.Slot, encoded, desired.Owners); err != nil {
 		cleanupErr := e.store.ClearSlot(candidate.Slot)
 		if cleanupErr != nil {
 			e.slotCleanupFailures++
@@ -182,7 +180,7 @@ func (e *engineCore) ApplyWithPolicyEpoch(ctx context.Context, desired policy.Po
 		if err := ctx.Err(); err != nil {
 			return e.rollbackCandidate(candidate.Slot, newLinks, err)
 		}
-		link, err := e.linker.Attach(ctx, cgroupID)
+		link, err := e.linker.Attach(ctx, desired.Owners[cgroupID])
 		if err != nil {
 			if link != nil {
 				if closeErr := removeSubjectLink(link); closeErr != nil {

@@ -20,7 +20,7 @@ type guardedTestStore struct {
 	identityErr error
 }
 
-func (s *guardedTestStore) ValidateCandidate(context.Context, encodedPolicySet) error {
+func (s *guardedTestStore) ValidateCandidate(context.Context, Candidate) error {
 	return s.identityErr
 }
 
@@ -40,7 +40,7 @@ func TestRecoveredEnginePreservesEpochForIdenticalSnapshot(t *testing.T) {
 	if err := engine.recover(active, encoded, map[uint64]io.Closer{10: handle}); err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), testCandidateForSet(set)); err != nil {
 		t.Fatal(err)
 	}
 	if store.active != active || len(linker.links) != 0 || handle.removed != 0 {
@@ -73,7 +73,7 @@ func TestRecoveredEngineDefersEntireSnapshotWhileIdentityIsUncertain(t *testing.
 				t.Fatal(err)
 			}
 			for _, candidate := range []policy.PolicySet{unisolated, set, testPolicySet(20)} {
-				if err := engine.Apply(context.Background(), candidate); err == nil {
+				if err := engine.Apply(context.Background(), testCandidateForSet(candidate)); err == nil {
 					t.Fatal("accepted uncertain candidate")
 				}
 				if store.active != active || len(store.calls) != 0 || handle.removed != 0 {
@@ -81,7 +81,7 @@ func TestRecoveredEngineDefersEntireSnapshotWhileIdentityIsUncertain(t *testing.
 				}
 			}
 			store.identityErr = nil
-			if err := engine.Apply(context.Background(), unisolated); err != nil {
+			if err := engine.Apply(context.Background(), testCandidateForSet(unisolated)); err != nil {
 				t.Fatal(err)
 			}
 			if store.active.PolicyEpoch != 28 || handle.removed != 1 {
@@ -106,7 +106,7 @@ func TestRecoveredEngineWaitsForRetiredReadersBeforeMutation(t *testing.T) {
 	if err := engine.recover(active, encoded, map[uint64]io.Closer{10: handle}); err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.Apply(context.Background(), testPolicySet(20)); err == nil {
+	if err := engine.Apply(context.Background(), testCandidate(20)); err == nil {
 		t.Fatal("reused slot while retired reader was active")
 	}
 	if store.active != active || len(store.calls) != 1 || store.calls[0] != "quiescent:1" || handle.removed != 0 {
@@ -150,7 +150,7 @@ func TestRecoveredClassificationChangeAcrossPublicationFailures(t *testing.T) {
 	if err := engine.recover(active, encoded, map[uint64]io.Closer{10: link}); err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.Apply(t.Context(), original); err != nil {
+	if err := engine.Apply(t.Context(), testCandidateForSet(original)); err != nil {
 		t.Fatal(err)
 	}
 	if _, stale := store.slots[0]; stale || store.active != active {
@@ -160,7 +160,7 @@ func TestRecoveredClassificationChangeAcrossPublicationFailures(t *testing.T) {
 	changed := original
 	changed.ClassifiedCgroups = []uint64{10, 20}
 	store.flipErr = errors.New("publication failed")
-	if err := engine.Apply(t.Context(), changed); !errors.Is(err, store.flipErr) {
+	if err := engine.Apply(t.Context(), testCandidateForSet(changed)); !errors.Is(err, store.flipErr) {
 		t.Fatalf("flip failure = %v", err)
 	}
 	if store.active != active || !equalEncodedPolicySets(store.slots[1], encoded) || len(store.slots) != 1 {
@@ -169,7 +169,7 @@ func TestRecoveredClassificationChangeAcrossPublicationFailures(t *testing.T) {
 
 	store.flipErr = nil
 	store.markErr = errors.New("lifecycle failed")
-	if err := engine.Apply(t.Context(), changed); !errors.Is(err, store.markErr) {
+	if err := engine.Apply(t.Context(), testCandidateForSet(changed)); !errors.Is(err, store.markErr) {
 		t.Fatalf("lifecycle failure = %v", err)
 	}
 	committed := activeConfiguration{Slot: 0, PolicyEpoch: 43}
@@ -184,7 +184,7 @@ func TestRecoveredClassificationChangeAcrossPublicationFailures(t *testing.T) {
 	store.markErr = nil
 	store.calls = nil
 	changed.ClassifiedCgroups = []uint64{20, 10}
-	if err := engine.Apply(t.Context(), changed); err != nil {
+	if err := engine.Apply(t.Context(), testCandidateForSet(changed)); err != nil {
 		t.Fatal(err)
 	}
 	if store.active != committed || len(store.calls) != 0 || store.markCalls != 3 || link.removed != 0 || len(linker.links) != 0 {

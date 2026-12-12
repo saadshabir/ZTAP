@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,13 +29,11 @@ func TestCommittedIdentityRequiresCompleteCurrentContainerStatus(t *testing.T) {
 	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "local", Name: "protected", UID: types.UID(uid)}, Spec: corev1.PodSpec{NodeName: "node-a"}, Status: corev1.PodStatus{QOSClass: corev1.PodQOSBurstable, Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{ContainerID: "containerd://" + container, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.1"}}}}
 	resolver := newK8sSubjectResolver(root)
-	if _, err := resolver.buildResolutionSnapshot("node-a", node, nil, []*corev1.Pod{&pod}); err != nil {
-		t.Fatal(err)
-	}
-	committed, err := resolver.ResolveWorkloadIdentity(context.Background(), id)
+	initial, err := resolver.buildResolutionSnapshot("node-a", node, nil, []*corev1.Pod{&pod})
 	if err != nil {
 		t.Fatal(err)
 	}
+	committed := initial.Owners[id]
 	if committed.PodUID != uid || committed.ContainerID != container || filepath.Join(root, committed.Path) != path {
 		t.Fatalf("incomplete persisted identity: %+v", committed)
 	}
@@ -54,17 +51,19 @@ func TestCommittedIdentityRequiresCompleteCurrentContainerStatus(t *testing.T) {
 			case "inconsistent":
 				pods[0].Status.ContainerStatuses[0].ContainerID = "containerd://" + strings.Repeat("b", 64)
 			}
-			if _, err := resolver.buildResolutionSnapshot("node-a", node, nil, pods); err != nil {
+			missing, err := resolver.buildResolutionSnapshot("node-a", node, nil, pods)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := resolver.ValidateWorkloadIdentity(context.Background(), committed); err == nil {
-				t.Fatal("uncertain live identity authorized policy removal")
+			if _, ok := missing.Owners[id]; ok {
+				t.Fatal("uncertain live identity carried into the candidate")
 			}
-			if _, err := resolver.buildResolutionSnapshot("node-a", node, nil, []*corev1.Pod{&pod}); err != nil {
+			current, err := resolver.buildResolutionSnapshot("node-a", node, nil, []*corev1.Pod{&pod})
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := resolver.ValidateWorkloadIdentity(context.Background(), committed); err != nil {
-				t.Fatalf("resolved identity remained degraded: %v", err)
+			if current.Owners[id] != committed || initial.Owners[id] != committed || len(missing.Owners) != 0 {
+				t.Fatal("resolution did not preserve independent snapshot ownership")
 			}
 		})
 	}

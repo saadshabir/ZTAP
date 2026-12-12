@@ -17,12 +17,12 @@ func TestLinuxExplicitCleanupRetriesAndPreservesForeignObjects(t *testing.T) {
 	cgroup := createTestCgroup(t)
 	id := mustCgroupID(t, cgroup)
 	root := createEngineTestBPFFSRoot(t)
-	options := LinuxEngineOptions{BPFFSRoot: root, ResolveCgroupPath: func(context.Context, uint64) (string, error) { return cgroup, nil }}
+	options := LinuxEngineOptions{BPFFSRoot: root}
 	engine, err := NewLinuxEngine(context.Background(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.Apply(context.Background(), restartProofPolicy(id, 1, 1)); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: restartProofPolicy(id, 1, 1), Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := engine.Close(); err != nil {

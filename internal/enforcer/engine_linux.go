@@ -116,8 +116,6 @@ type linuxEngineStore struct {
 	heartbeatCancel  context.CancelFunc
 	heartbeatDone    chan struct{}
 	owners           map[uint64]WorkloadIdentity
-	resolveIdentity  func(context.Context, uint64) (WorkloadIdentity, error)
-	validateIdentity func(context.Context, WorkloadIdentity) error
 	cgroupRoot       string
 	programs         map[ebpf.ProgramID]*ebpf.Program
 	stalePrograms    []uint32
@@ -125,7 +123,6 @@ type linuxEngineStore struct {
 	guard            *WorkloadGuardOptions
 	guardOwners      map[uint64]durableGuardOwner
 	guardLinks       map[uint64][3]link.Link
-	resolvePath      CgroupPathResolver
 }
 
 type slotMapCounts struct {
@@ -137,8 +134,6 @@ type slotMapCounts struct {
 }
 
 type linuxSubjectLinker struct {
-	cgroupRoot    string
-	resolvePath   CgroupPathResolver
 	egress        *ebpf.Program
 	ingress       *ebpf.Program
 	cgroupStorage *ebpf.Map
@@ -417,7 +412,7 @@ func enginePinPathAt(directory *os.File, name string) (string, error) {
 	return filepath.Join("/proc/self/fd", strconv.FormatUint(uint64(directory.Fd()), 10), name), nil
 }
 
-func (s *linuxEngineStore) PopulateSlot(ctx context.Context, slot uint32, encoded encodedPolicySet) error {
+func (s *linuxEngineStore) PopulateSlot(ctx context.Context, slot uint32, encoded encodedPolicySet, owners map[uint64]WorkloadIdentity) error {
 	if ctx == nil {
 		return errors.New("populate policy context is nil")
 	}
@@ -467,11 +462,13 @@ func (s *linuxEngineStore) PopulateSlot(ctx context.Context, slot uint32, encode
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		path, err := s.resolvePath(ctx, key.CgroupID)
+		owner := owners[key.CgroupID]
+		cgroup, err := s.openOwner(owner)
 		if err != nil {
 			return err
 		}
-		if err := s.rememberOwner(ctx, key.CgroupID, path); err != nil {
+		_ = cgroup.Close()
+		if err := s.rememberOwner(owner); err != nil {
 			return err
 		}
 		key.Slot = slot

@@ -4,7 +4,6 @@ package enforcer
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/netip"
 	"os"
@@ -19,35 +18,16 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/saadshabir/ZTAP/internal/policy"
 	"github.com/saadshabir/ZTAP/internal/restartproof"
-	"golang.org/x/sys/unix"
 )
 
-func productionGuardTestOptions(t *testing.T, parent, bootstrap, pins string, paths map[uint64]string) LinuxEngineOptions {
+func productionGuardTestOptions(t *testing.T, parent, bootstrap, pins string) LinuxEngineOptions {
 	t.Helper()
-	identity := func(id uint64, path string) WorkloadIdentity {
-		var st unix.Stat_t
-		if err := unix.Stat(path, &st); err != nil {
-			t.Fatal(err)
-		}
-		relative, err := filepath.Rel("/sys/fs/cgroup", path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return WorkloadIdentity{CgroupID: id, Device: uint64(st.Dev), Path: relative, PodUID: "11111111-2222-3333-4444-555555555555", ContainerID: strings.Repeat("a", 64)}
-	}
 	parentRelative, err := filepath.Rel("/sys/fs/cgroup", parent)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return LinuxEngineOptions{CgroupRoot: "/sys/fs/cgroup", BPFFSRoot: pins,
-		ResolveCgroupPath: func(_ context.Context, id uint64) (string, error) {
-			if paths[id] == "" {
-				return "", fmt.Errorf("unresolved cgroup %d", id)
-			}
-			return paths[id], nil
-		},
-		ResolveIdentity: func(_ context.Context, id uint64) (WorkloadIdentity, error) { return identity(id, paths[id]), nil },
-		Guard:           &WorkloadGuardOptions{Parents: []string{parentRelative}, HostNetnsCookie: ^uint64(0), BootstrapIdentity: identity(mustCgroupID(t, bootstrap), bootstrap), APIPeers: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:1")}},
+		Guard: &WorkloadGuardOptions{Parents: []string{parentRelative}, HostNetnsCookie: ^uint64(0), BootstrapIdentity: testCgroupOwner(t, bootstrap), APIPeers: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:1")}},
 	}
 }
 
@@ -59,7 +39,7 @@ func TestProductionGuardOwnerHelper(t *testing.T) {
 	id := mustCgroupID(t, known)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
-	options := productionGuardTestOptions(t, parent, bootstrap, pins, map[uint64]string{id: known})
+	options := productionGuardTestOptions(t, parent, bootstrap, pins)
 	var spec *ebpf.CollectionSpec
 	if target := os.Getenv("ZTAP_GUARD_CHECKPOINT"); target != "" {
 		spec = compatibleRestartProgramSpec(t)
@@ -89,7 +69,7 @@ func TestProductionGuardOwnerHelper(t *testing.T) {
 		}
 	}()
 	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{id}}
-	if err := engine.Apply(ctx, set); err != nil {
+	if err := engine.Apply(ctx, Candidate{Policy: set, Owners: cgroupOwners(t, known)}); err != nil {
 		t.Fatal(err)
 	}
 	ready := os.NewFile(3, "guard ready")
@@ -110,12 +90,13 @@ func TestLinuxGuardCompatibleUpgradeCheckpointRecovery(t *testing.T) {
 			bootstrap := createSubCgroup(t, parent, "agent.scope")
 			pins := createEngineTestBPFFSRoot(t)
 			knownID := mustCgroupID(t, known)
-			options := productionGuardTestOptions(t, parent, bootstrap, pins, map[uint64]string{knownID: known})
+			options := productionGuardTestOptions(t, parent, bootstrap, pins)
 			engine, err := NewLinuxEngine(t.Context(), options)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := engine.Apply(t.Context(), policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{knownID}}); err != nil {
+			set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{knownID}}
+			if err := engine.Apply(t.Context(), Candidate{Owners: cgroupOwners(t, known), Policy: set}); err != nil {
 				t.Fatal(err)
 			}
 			original, err := engine.store.programGeneration()
@@ -191,6 +172,38 @@ func TestLinuxGuardCompatibleUpgradeCheckpointRecovery(t *testing.T) {
 	}
 }
 
+func TestLinuxGuardRejectsIncompleteCandidateBeforeCommit(t *testing.T) {
+	requireLinuxEBPFRoot(t)
+	parent := createSubCgroup(t, createTestCgroup(t), "kubepods.slice")
+	bootstrap := createSubCgroup(t, parent, "agent.scope")
+	workload := createSubCgroup(t, parent, "known.scope")
+	options := productionGuardTestOptions(t, parent, bootstrap, createEngineTestBPFFSRoot(t))
+	engine, err := NewLinuxEngine(t.Context(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engine.Close() }()
+	owner := testCgroupOwner(t, workload)
+	id := owner.CgroupID
+	subject := testPolicySet(id)
+	classified := subject
+	classified.ClassifiedCgroups = []uint64{id}
+	wrong := owner
+	wrong.Device++
+	for name, candidate := range map[string]Candidate{
+		"unclassified subject": {Policy: subject, Owners: map[uint64]WorkloadIdentity{id: owner}},
+		"missing owner":        {Policy: classified},
+		"wrong device":         {Policy: classified, Owners: map[uint64]WorkloadIdentity{id: wrong}},
+	} {
+		if err := engine.Apply(t.Context(), candidate); err == nil || engine.active.PolicyEpoch != 0 || len(engine.links) != 0 {
+			t.Fatalf("%s: epoch=%d links=%d err=%v", name, engine.active.PolicyEpoch, len(engine.links), err)
+		}
+	}
+	if err := engine.Apply(t.Context(), Candidate{Policy: classified, Owners: map[uint64]WorkloadIdentity{id: owner}}); err != nil {
+		t.Fatalf("valid retry: %v", err)
+	}
+}
+
 func TestLinuxGuardRestartFailuresKeepProgramRegistryBounded(t *testing.T) {
 	requireLinuxEBPFRoot(t)
 	parent := createSubCgroup(t, createTestCgroup(t), "kubepods.slice")
@@ -198,14 +211,14 @@ func TestLinuxGuardRestartFailuresKeepProgramRegistryBounded(t *testing.T) {
 	workload := createSubCgroup(t, parent, "known.scope")
 	id := mustCgroupID(t, workload)
 	pins := createEngineTestBPFFSRoot(t)
-	options := productionGuardTestOptions(t, parent, bootstrap, pins, map[uint64]string{id: workload})
+	options := productionGuardTestOptions(t, parent, bootstrap, pins)
 	engine, err := NewLinuxEngine(t.Context(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{id},
 		Subjects: []policy.Subject{{CgroupID: id, Isolated: policy.DirectionIngress}}}
-	if err := engine.Apply(t.Context(), set); err != nil {
+	if err := engine.Apply(t.Context(), Candidate{Policy: set, Owners: cgroupOwners(t, workload)}); err != nil {
 		t.Fatal(err)
 	}
 	generationSize := len(engine.store.collection.Programs)
@@ -338,7 +351,7 @@ func TestLinuxProductionGuardBlocksNewWorkloadsAcrossOwnerLoss(t *testing.T) {
 				waited = true
 			}
 			knownID, unknownID := mustCgroupID(t, known), mustCgroupID(t, unknown)
-			engine, err := NewLinuxEngine(context.Background(), productionGuardTestOptions(t, parent, bootstrap, pins, map[uint64]string{knownID: known, unknownID: unknown}))
+			engine, err := NewLinuxEngine(context.Background(), productionGuardTestOptions(t, parent, bootstrap, pins))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -359,7 +372,7 @@ func TestLinuxProductionGuardBlocksNewWorkloadsAcrossOwnerLoss(t *testing.T) {
 				}
 			}
 			set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ClassifiedCgroups: []uint64{knownID, unknownID}}
-			if err := engine.Apply(context.Background(), set); err != nil {
+			if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, known, unknown)}); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(400 * time.Millisecond)
@@ -377,9 +390,6 @@ func TestLinuxBootGuardPartialPublication(t *testing.T) {
 	if root := os.Getenv("ZTAP_BOOT_TEST_PARTIAL_ROOT"); root != "" {
 		_, err := NewLinuxEngine(t.Context(), LinuxEngineOptions{
 			BPFFSRoot: root,
-			ResolveCgroupPath: func(context.Context, uint64) (string, error) {
-				return "", fmt.Errorf("workload resolution is unavailable before the runtime")
-			},
 			ObserveCheckpoint: func(name string) {
 				if name == "durable-metadata-pinned" {
 					os.Exit(86)

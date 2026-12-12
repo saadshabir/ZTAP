@@ -29,13 +29,14 @@ import (
 )
 
 type snapshotCapturingEngine struct {
-	calls int
-	set   policy.PolicySet
+	calls  int
+	set    policy.PolicySet
+	owners map[uint64]enforcer.WorkloadIdentity
 }
 
-func (e *snapshotCapturingEngine) Apply(_ context.Context, set policy.PolicySet) error {
+func (e *snapshotCapturingEngine) Apply(_ context.Context, candidate enforcer.Candidate) error {
 	e.calls++
-	e.set = set
+	e.set, e.owners = candidate.Policy, candidate.Owners
 	return nil
 }
 
@@ -938,10 +939,7 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 	if localPod.CgroupIDs[0] != wantID {
 		t.Fatalf("local cgroup ID = %d, want %d", localPod.CgroupIDs[0], wantID)
 	}
-	gotPath, err := resolver.ResolveCgroupPath(context.Background(), wantID)
-	if err != nil {
-		t.Fatalf("ResolveCgroupPath failed: %v", err)
-	}
+	gotPath := filepath.Join(resolver.cgroupRoot, input.Owners[wantID].Path)
 	if gotPath != cgroupPath {
 		t.Fatalf("cgroup path = %q, want %q", gotPath, cgroupPath)
 	}
@@ -999,11 +997,12 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 	}
 
 	// A replacement snapshot drops paths for subjects no longer present.
-	if _, err := resolver.buildResolutionSnapshot("node-a", node, namespaces, pods[1:]); err != nil {
+	removed, err := resolver.buildResolutionSnapshot("node-a", node, namespaces, pods[1:])
+	if err != nil {
 		t.Fatalf("BuildResolutionSnapshot after pod removal failed: %v", err)
 	}
-	if _, err := resolver.ResolveCgroupPath(context.Background(), wantID); err == nil {
-		t.Fatal("ResolveCgroupPath found an ID removed from the latest snapshot")
+	if len(removed.Owners) != 0 || len(invalidated.Owners) != 0 || engine.owners[wantID].Device != wantIdentity.device {
+		t.Fatal("later snapshots changed the original candidate or retained an invalid owner")
 	}
 }
 
@@ -1155,7 +1154,7 @@ func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: pod.Spec.NodeName},
 		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.1"}}}}
-	build := func() policy.ResolutionInput {
+	build := func() enforcer.ResolutionSnapshot {
 		t.Helper()
 		input, err := resolver.buildResolutionSnapshot(node.Name, node, []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}}}, []*corev1.Pod{&pod})
 		if err != nil {
@@ -1171,9 +1170,9 @@ func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
 	if err != nil || len(result.Rejected) != 0 || len(engine.set.Subjects) != 1 {
 		t.Fatalf("apply selected static Pod: subjects=%v rejected=%v err=%v", engine.set.Subjects, result.Rejected, err)
 	}
-	owner, err := resolver.ResolveWorkloadIdentity(t.Context(), engine.set.Subjects[0].CgroupID)
-	if err != nil || owner.PodUID != runtimeUID || owner.Path != path || owner.ContainerID != id {
-		t.Fatalf("static Pod owner = %+v, err=%v", owner, err)
+	owner := engine.owners[engine.set.Subjects[0].CgroupID]
+	if owner.PodUID != runtimeUID || owner.Path != path || owner.ContainerID != id {
+		t.Fatalf("static Pod owner = %+v", owner)
 	}
 	original := pod.DeepCopy()
 	pod.UID = "83e0473b-9adc-488c-af12-616f90ff072f"
@@ -1181,8 +1180,8 @@ func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
 	if got := flowSubjects(snapshot.Pods)[owner.CgroupID].UID; got != string(pod.UID) {
 		t.Fatalf("recreated mirror attribution UID = %q, want %q", got, pod.UID)
 	}
-	if err := resolver.ValidateWorkloadIdentity(t.Context(), owner); err != nil {
-		t.Fatalf("mirror recreation invalidated committed runtime owner: %v", err)
+	if snapshot.Owners[owner.CgroupID] != owner {
+		t.Fatal("mirror recreation invalidated committed runtime owner")
 	}
 	if _, err := resolver.buildResolutionSnapshot(node.Name, node, nil, []*corev1.Pod{original, &pod}); err == nil {
 		t.Fatal("accepted two mirror objects claiming the same cgroup")
@@ -1261,7 +1260,7 @@ func TestExtractRunningContainerdIDsRejectsNilPod(t *testing.T) {
 		t.Fatalf("nil pod IDs=%v failure=%d, want no IDs and not-found failure", ids, failure)
 	}
 	resolver := newK8sSubjectResolver(t.TempDir())
-	if cgroups, failure := resolver.resolvePodCgroupsCached(nil, time.Now(), nil); len(cgroups) != 0 || failure != policy.CgroupResolutionFailureNotFound {
+	if cgroups, failure, err := resolver.resolvePodCgroupsCached(nil, time.Now(), nil); err != nil || len(cgroups) != 0 || failure != policy.CgroupResolutionFailureNotFound {
 		t.Fatalf("nil pod cgroups=%v failure=%d, want no cgroups and not-found failure", cgroups, failure)
 	}
 }
@@ -1394,7 +1393,8 @@ func TestTerminalPeersCannotAuthorizeReusedIPs(t *testing.T) {
 					}},
 				},
 			}
-			result, err := policy.CompileNativePolicies([]policy.NativeNetworkPolicy{native}, input)
+			input.Owners[42] = enforcer.WorkloadIdentity{CgroupID: 42, Device: 1, Path: "scope", PodUID: "api", ContainerID: strings.Repeat("a", 64)}
+			result, err := enforcer.ReconcileNativePolicySnapshot(t.Context(), nativeDryRunEngine{}, []policy.NativeNetworkPolicy{native}, input)
 			if err != nil {
 				t.Fatal(err)
 			}

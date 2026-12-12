@@ -3,62 +3,65 @@
 package cli
 
 import (
-	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/saadshabir/ZTAP/internal/enforcer"
 )
 
-func TestWorkloadSnapshotRejectsConflictingIdentitiesBeforePublication(t *testing.T) {
-	r := newK8sSubjectResolver(t.TempDir())
-	path := filepath.Join(r.cgroupRoot, "scope")
-	a, b := cgroupCacheKey{runtimeUID: "pod-a", containerID: "a"}, cgroupCacheKey{runtimeUID: "pod-b", containerID: "b"}
-	cached := cachedPodCgroup{value: resolvedPodCgroup{ID: 42, Path: path}, identity: cgroupFilesystemIdentity{device: 1, inode: 42}}
-	r.cacheCgroup(a, cached)
-	if err := r.publishWorkloadSnapshot(map[uint64]string{42: path}, map[cgroupCacheKey]struct{}{a: {}}); err != nil {
+// A second running container resolving to the same directory must not be
+// deduplicated before its runtime identity is checked. Exercise a cache hit
+// for the first container and a fresh resolution for the second.
+func TestWorkloadSnapshotRejectsConflictingIdentities(t *testing.T) {
+	root := t.TempDir()
+	r := newK8sSubjectResolver(root)
+	scope := func(id string) string {
+		return filepath.Join(root, "kubepods.slice", "kubepods-poduid.slice", "cri-containerd-"+id+".scope")
+	}
+	status := func(id string) corev1.ContainerStatus {
+		return corev1.ContainerStatus{ContainerID: "containerd://" + id, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
+	}
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	if err := os.MkdirAll(scope(a), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	previous, err := r.ResolveWorkloadIdentity(context.Background(), 42)
-	if err != nil {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "local"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", UID: "uid"}, Spec: corev1.PodSpec{NodeName: node.Name},
+		Status: corev1.PodStatus{QOSClass: corev1.PodQOSGuaranteed, ContainerStatuses: []corev1.ContainerStatus{status(a)}}}
+	build := func() (enforcer.ResolutionSnapshot, error) {
+		return r.buildResolutionSnapshot(node.Name, node, nil, []*corev1.Pod{pod})
+	}
+	first, err := build()
+	if err != nil || len(first.Owners) != 1 {
+		t.Fatalf("first snapshot: %+v, %v", first, err)
+	}
+	id := first.Pods[0].CgroupIDs[0]
+	if err := os.Symlink(scope(a), scope(b)); err != nil {
 		t.Fatal(err)
 	}
-	r.cacheCgroup(b, cached)
-	err = r.publishWorkloadSnapshot(map[uint64]string{42: path}, map[cgroupCacheKey]struct{}{a: {}, b: {}})
-	if err == nil || !strings.Contains(err.Error(), "conflicting workload identities") {
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, status(b))
+	if _, err := build(); !errors.Is(err, errRedirectedScope) {
 		t.Fatalf("conflict error = %v", err)
 	}
-	current, err := r.ResolveWorkloadIdentity(context.Background(), 42)
-	if err != nil || current != previous {
-		t.Fatalf("failed candidate changed published ownership: %+v %v", current, err)
-	}
-	if err := r.publishWorkloadSnapshot(map[uint64]string{42: path}, map[cgroupCacheKey]struct{}{b: {}}); err != nil {
+	if err := os.Remove(scope(b)); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.ValidateWorkloadIdentity(context.Background(), previous); err == nil {
-		t.Fatal("replacement authorized old ownership")
-	}
-	if err := r.publishWorkloadSnapshot(nil, nil); err != nil {
+	if err := os.Mkdir(scope(b), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.ResolveWorkloadIdentity(context.Background(), 42); err == nil {
-		t.Fatal("removed identity remained indexed")
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{status(b)}
+	next, err := build()
+	if err != nil || len(next.Owners) != 1 {
+		t.Fatalf("replacement snapshot: %+v, %v", next, err)
 	}
-}
-
-func BenchmarkWorkloadIdentityLookup(b *testing.B) {
-	r := newK8sSubjectResolver("/sys/fs/cgroup")
-	r.workloadIdentities = make(map[uint64]enforcer.WorkloadIdentity, 250)
-	for i := uint64(1); i <= 250; i++ {
-		r.workloadIdentities[i] = enforcer.WorkloadIdentity{CgroupID: i, PodUID: "pod", ContainerID: "container", Path: "scope"}
-	}
-	ctx := context.Background()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := r.ResolveWorkloadIdentity(ctx, uint64(i%250+1)); err != nil {
-			b.Fatal(err)
-		}
+	newID := next.Pods[0].CgroupIDs[0]
+	if id == newID || next.Owners[newID].ContainerID != b || first.Owners[id].ContainerID != a || len(first.Owners) != 1 {
+		t.Fatalf("snapshots mixed owners: %+v, %+v", first.Owners, next.Owners)
 	}
 }

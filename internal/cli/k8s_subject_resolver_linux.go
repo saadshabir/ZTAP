@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -20,11 +19,9 @@ import (
 	"github.com/saadshabir/ZTAP/internal/policy"
 )
 
+// The serial reconciliation loop owns the cache. No engine reads it.
 type k8sSubjectResolver struct {
 	cgroupRoot                  string
-	mu                          sync.RWMutex
-	cgroupPath                  map[uint64]string
-	workloadIdentities          map[uint64]enforcer.WorkloadIdentity
 	cgroupCache                 map[cgroupCacheKey]cachedPodCgroup
 	runningObservedAt           map[cgroupCacheKey]time.Time
 	unresolvedRunningContainers int
@@ -46,7 +43,7 @@ type cgroupFilesystemIdentity struct {
 }
 
 type cachedPodCgroup struct {
-	value    resolvedPodCgroup
+	path     string
 	identity cgroupFilesystemIdentity
 }
 
@@ -57,7 +54,6 @@ func newK8sSubjectResolver(cgroupRoot string) *k8sSubjectResolver {
 	}
 	return &k8sSubjectResolver{
 		cgroupRoot:        cgroupRoot,
-		cgroupPath:        make(map[uint64]string),
 		cgroupCache:       make(map[cgroupCacheKey]cachedPodCgroup),
 		runningObservedAt: make(map[cgroupCacheKey]time.Time),
 	}
@@ -174,6 +170,8 @@ func validRuntimePodUID(uid string) bool {
 	return err == nil
 }
 
+var errRedirectedScope = errors.New("container cgroup path redirects to a different scope")
+
 func findContainerCgroupPath(cgroupRoot string, key cgroupCacheKey) (string, error) {
 	containerID := key.containerID
 	if len(containerID) != 64 {
@@ -209,8 +207,10 @@ func findContainerCgroupPath(cgroupRoot string, key cgroupCacheKey) (string, err
 		}
 		pathSegments := append([]string{cgroupRoot}, podSlice...)
 		path := filepath.Join(append(pathSegments, "cri-containerd-"+containerID+".scope")...)
-		path, err := resolveCgroupPathUnderRoot(cgroupRoot, path)
-		if err != nil {
+		if err := validateContainerCgroupPath(cgroupRoot, path); err != nil {
+			if errors.Is(err, errRedirectedScope) {
+				return "", err
+			}
 			lastErr = err
 			continue
 		}
@@ -228,37 +228,37 @@ func findContainerCgroupPath(cgroupRoot string, key cgroupCacheKey) (string, err
 	return "", fmt.Errorf("locate exact containerd systemd cgroup: %w", lastErr)
 }
 
-func resolveCgroupPathUnderRoot(root, target string) (string, error) {
+func validateContainerCgroupPath(root, target string) error {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(target) {
-		return "", errors.New("cgroup root and target must be absolute")
+		return errors.New("cgroup root and target must be absolute")
 	}
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return "", fmt.Errorf("resolve cgroup root: %w", err)
+		return fmt.Errorf("resolve cgroup root: %w", err)
 	}
 	resolvedTarget, err := filepath.EvalSymlinks(target)
 	if err != nil {
-		return "", err
+		return err
 	}
-	relative, err := filepath.Rel(resolvedRoot, resolvedTarget)
-	if err != nil || relative == "." || relative == ".." || filepath.IsAbs(relative) ||
-		(len(relative) >= 3 && relative[:3] == ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("resolved cgroup path %q is outside root %q", resolvedTarget, resolvedRoot)
+	// Cache only the exact systemd scope. A symlink to another container
+	// would otherwise keep passing stat checks on that container's inode.
+	relative, err := filepath.Rel(root, target)
+	if err != nil || !filepath.IsLocal(relative) || relative == "." || filepath.Join(resolvedRoot, relative) != resolvedTarget {
+		return fmt.Errorf("%w: %q resolves to %q", errRedirectedScope, target, resolvedTarget)
 	}
-	return filepath.Clean(resolvedTarget), nil
+	return nil
 }
 
-func (r *k8sSubjectResolver) resolvePodCgroupsCached(pod *corev1.Pod, observedAt time.Time, active map[cgroupCacheKey]struct{}) ([]resolvedPodCgroup, policy.CgroupResolutionFailure) {
+func (r *k8sSubjectResolver) resolvePodCgroupsCached(pod *corev1.Pod, observedAt time.Time, active map[cgroupCacheKey]struct{}) ([]enforcer.WorkloadIdentity, policy.CgroupResolutionFailure, error) {
 	containerIDs, failure := extractRunningContainerdIDs(pod)
 	if len(containerIDs) == 0 {
-		return nil, failure
+		return nil, failure, nil
 	}
 	runtimeUID, err := podRuntimeUID(pod)
 	if err != nil {
-		return nil, policy.CgroupResolutionFailureNotFound
+		return nil, policy.CgroupResolutionFailureNotFound, nil
 	}
-	cgroups := make([]resolvedPodCgroup, 0, len(containerIDs))
-	seen := make(map[uint64]struct{})
+	cgroups := make([]enforcer.WorkloadIdentity, 0, len(containerIDs))
 	qos := pod.Status.QOSClass
 	if qos == "" {
 		qos = corev1.PodQOSBurstable
@@ -266,43 +266,22 @@ func (r *k8sSubjectResolver) resolvePodCgroupsCached(pod *corev1.Pod, observedAt
 	for _, containerID := range containerIDs {
 		key := cgroupCacheKey{containerID: containerID, runtimeUID: runtimeUID, qos: qos}
 		active[key] = struct{}{}
-		r.observeRunningContainer(key, observedAt)
-		if cached, ok := r.cachedCgroup(key); ok {
-			identity, err := cgroupFilesystemIdentityForPath(cached.value.Path)
-			if err == nil && identity == cached.identity {
-				if _, duplicate := seen[cached.value.ID]; !duplicate {
-					seen[cached.value.ID] = struct{}{}
-					cgroups = append(cgroups, cached.value)
-				}
-				continue
-			}
-			r.deleteCachedCgroup(key)
+		if _, ok := r.runningObservedAt[key]; !ok {
+			r.runningObservedAt[key] = observedAt
 		}
-
-		path, err := findContainerCgroupPath(r.cgroupRoot, key)
+		owner, err := r.resolveContainer(key)
+		if errors.Is(err, errRedirectedScope) {
+			return nil, failure, err
+		}
 		if err != nil {
 			if failure == policy.CgroupResolutionFailureNone {
 				failure = policy.CgroupResolutionFailureNotFound
 			}
 			continue
 		}
-		identity, err := cgroupFilesystemIdentityForPath(path)
-		if err != nil {
-			if failure == policy.CgroupResolutionFailureNone {
-				failure = policy.CgroupResolutionFailureNotFound
-			}
-			continue
-		}
-		value := resolvedPodCgroup{ID: identity.inode, Path: filepath.Clean(path)}
-		r.cacheCgroup(key, cachedPodCgroup{value: value, identity: identity})
-		if _, duplicate := seen[value.ID]; duplicate {
-			continue
-		}
-		seen[value.ID] = struct{}{}
-		cgroups = append(cgroups, value)
+		cgroups = append(cgroups, owner)
 	}
-	sort.Slice(cgroups, func(i, j int) bool { return cgroups[i].ID < cgroups[j].ID })
-	return cgroups, failure
+	return cgroups, failure, nil
 }
 
 func runningContainerWithIDCount(pod *corev1.Pod) int {
@@ -323,57 +302,33 @@ func runningContainerWithIDCount(pod *corev1.Pod) int {
 	return count
 }
 
-func (r *k8sSubjectResolver) observeRunningContainer(key cgroupCacheKey, observedAt time.Time) {
-	if key.containerID == "" || observedAt.IsZero() {
-		return
-	}
-	r.mu.Lock()
-	if r.runningObservedAt == nil {
-		r.runningObservedAt = make(map[cgroupCacheKey]time.Time)
-	}
-	if _, exists := r.runningObservedAt[key]; !exists {
-		r.runningObservedAt[key] = observedAt
-	}
-	r.mu.Unlock()
-}
-
-func (r *k8sSubjectResolver) pruneRunningObservations(active map[cgroupCacheKey]struct{}) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for key := range r.runningObservedAt {
-		if _, exists := active[key]; !exists {
-			delete(r.runningObservedAt, key)
+// A cache hit saves the layout search only. Check both device and inode
+// before constructing an owner from this Pod's current runtime facts.
+func (r *k8sSubjectResolver) resolveContainer(key cgroupCacheKey) (enforcer.WorkloadIdentity, error) {
+	cached, ok := r.cgroupCache[key]
+	if ok {
+		current, err := cgroupFilesystemIdentityForPath(cached.path)
+		if err != nil || current != cached.identity {
+			delete(r.cgroupCache, key)
+			ok = false
 		}
 	}
-}
-
-func (r *k8sSubjectResolver) setUnresolvedRunning(count int) {
-	if count < 0 {
-		count = 0
+	if !ok {
+		path, err := findContainerCgroupPath(r.cgroupRoot, key)
+		if err != nil {
+			return enforcer.WorkloadIdentity{}, err
+		}
+		identity, err := cgroupFilesystemIdentityForPath(path)
+		if err != nil {
+			return enforcer.WorkloadIdentity{}, err
+		}
+		cached = cachedPodCgroup{path: path, identity: identity}
+		r.cgroupCache[key] = cached
 	}
-	r.mu.Lock()
-	r.unresolvedRunningContainers = count
-	r.mu.Unlock()
-}
-
-func (r *k8sSubjectResolver) cachedCgroup(key cgroupCacheKey) (cachedPodCgroup, bool) {
-	r.mu.RLock()
-	value, ok := r.cgroupCache[key]
-	r.mu.RUnlock()
-	return value, ok
-}
-
-func (r *k8sSubjectResolver) cacheCgroup(key cgroupCacheKey, value cachedPodCgroup) {
-	r.mu.Lock()
-	if r.cgroupCache == nil {
-		r.cgroupCache = make(map[cgroupCacheKey]cachedPodCgroup)
+	relative, err := filepath.Rel(r.cgroupRoot, cached.path)
+	if err != nil {
+		return enforcer.WorkloadIdentity{}, err
 	}
-	r.cgroupCache[key] = value
-	r.mu.Unlock()
-}
-
-func (r *k8sSubjectResolver) deleteCachedCgroup(key cgroupCacheKey) {
-	r.mu.Lock()
-	delete(r.cgroupCache, key)
-	r.mu.Unlock()
+	return enforcer.WorkloadIdentity{CgroupID: cached.identity.inode, Device: cached.identity.device,
+		Path: relative, PodUID: key.runtimeUID, ContainerID: key.containerID}, nil
 }
