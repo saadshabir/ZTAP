@@ -818,7 +818,7 @@ func TestNativeAgentHTTPHealthAndReadinessLifecycle(t *testing.T) {
 }
 
 func TestNativeAgentMetricsUsePrivateRegistry(t *testing.T) {
-	status, err := startNativeAgentHTTP("127.0.0.1:0")
+	status, err := startNativeAgentHTTPWithListener("127.0.0.1:0", nil)
 	if err != nil {
 		t.Fatalf("start status server: %v", err)
 	}
@@ -849,7 +849,7 @@ func TestNativeAgentMetricsUsePrivateRegistry(t *testing.T) {
 }
 
 func TestNativeAgentHTTPStatusEndpointsRequireGET(t *testing.T) {
-	status, err := startNativeAgentHTTP("127.0.0.1:0")
+	status, err := startNativeAgentHTTPWithListener("127.0.0.1:0", nil)
 	if err != nil {
 		t.Fatalf("start status server: %v", err)
 	}
@@ -872,7 +872,7 @@ func TestNativeAgentHTTPStatusEndpointsRequireGET(t *testing.T) {
 }
 
 func TestNativeAgentHTTPCloseMarksStopping(t *testing.T) {
-	status, err := startNativeAgentHTTP("127.0.0.1:0")
+	status, err := startNativeAgentHTTPWithListener("127.0.0.1:0", nil)
 	if err != nil {
 		t.Fatalf("start status server: %v", err)
 	}
@@ -896,7 +896,7 @@ func (p *staticEngineMetricsProvider) MetricsSnapshot(context.Context) (enforcer
 }
 
 func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
-	status, err := startNativeAgentHTTP("127.0.0.1:0")
+	status, err := startNativeAgentHTTPWithListener("127.0.0.1:0", nil)
 	if err != nil {
 		t.Fatalf("start status server: %v", err)
 	}
@@ -953,7 +953,7 @@ func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
 }
 
 func TestNativeAgentReportsClassificationDelayAndUnresolvedContainers(t *testing.T) {
-	status, err := startNativeAgentHTTP("127.0.0.1:0")
+	status, err := startNativeAgentHTTPWithListener("127.0.0.1:0", nil)
 	if err != nil {
 		t.Fatalf("start status server: %v", err)
 	}

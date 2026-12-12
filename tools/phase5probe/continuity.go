@@ -28,10 +28,6 @@ type continuityReport struct {
 
 // Both requests execute in this process's workload cgroup. The allowed stream
 // reuses its TCP connection so returning responses also exercise reply state.
-func runContinuityProbe(denied, allowed string, interval, requestTimeout, maxDuration time.Duration, stopFile string, output io.Writer) error {
-	return runClassificationProbe(denied, allowed, interval, requestTimeout, maxDuration, stopFile, "", output)
-}
-
 // Before the release marker, even a TCP connection to the future allowed
 // control is prohibited. The deployed guard gate creates the marker before
 // restoring the controller, after observing a sustained unclassified outage.

@@ -64,8 +64,8 @@ coverage requires the [pre-runtime gate](deployment.md#reboot-protection-on-syst
    subject selector is unusable, the fallback covers all local Pods in the
    policy namespace except those using `hostNetwork`. Accepted policies still
    contribute rules. Selected IPv6 workloads are quarantined in the affected
-   directions. At this baseline, offline validation accepts an exclusion
-   equal to its parent CIDR and expansion yields no prefixes.
+   directions. Phase 1 corrected the Phase 0 behavior that accepted an
+   exclusion equal to its parent CIDR. Each exclusion must be a strict subnet.
 4. Validate the compiled set, then append sorted, unique classifications for
    all resolved local ordinary cgroups. Limits are 16,384 subjects, 16,384
    classifications and 16,384 rule entries including Node and self addresses.

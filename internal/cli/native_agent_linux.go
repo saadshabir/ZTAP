@@ -500,7 +500,7 @@ func nativePolicySnapshot(nodeName string, policyLister networkinglisters.Networ
 		return left.Name < right.Name
 	})
 
-	if err := validatePacketSocketIsolationRefs(pods); err != nil {
+	if err := validatePacketSocketIsolation(pods); err != nil {
 		return nil, policy.ResolutionInput{}, nativeSnapshotTelemetry{}, err
 	}
 	input, err := resolver.buildResolutionSnapshot(nodeName, node, namespaces, pods)

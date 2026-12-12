@@ -5,10 +5,10 @@ objects. The node agent watches the cluster, resolves selectors and local
 container cgroups, then replaces the node-local eBPF policy snapshot
 atomically.
 
-The tested cluster profile is Kubernetes `1.36.4`. The current checkout uses
-`k8s.io/* v0.37.1` client libraries; that dependency version does not establish
-support for another cluster version. ZTAP implements a deliberate IPv4-only
-subset, with explicit rejection of unsupported native features.
+The tested cluster profile is Kubernetes `1.36.4`. The Kubernetes client
+versions in [go.mod](../go.mod) do not establish support for another cluster
+version. ZTAP implements an IPv4-only subset and explicitly rejects
+unsupported native features.
 
 ## Accepted input
 
@@ -20,11 +20,15 @@ subset, with explicit rejection of unsupported native features.
   Oversized files and stdin streams fail with exit code 2 before YAML decoding.
 - `podSelector` selects subjects in the policy namespace.
 - `namespaceSelector` and `podSelector` select peer Pods.
-- `ipBlock` selects IPv4 addresses; `except` ranges are supported.
+- `ipBlock` selects IPv4 addresses. Each `except` range must fall inside
+  `cidr` and have a longer prefix. Offline validation now rejects an equal
+  prefix, even when masking host bits makes the two ranges identical.
 - Empty subject selectors select every Pod in the policy namespace.
 - `Ingress` and `Egress` isolation are independent.
 - Omitted `policyTypes` follows Kubernetes defaulting: ingress is selected,
-  and egress is selected when egress rules are present.
+  and egress is selected when egress rules are present. Offline validation
+  deliberately rejects an explicit `policyTypes: []`. Omit the field to use
+  defaulting.
 - Policies combine additively. Empty directional rule lists implement
   default-deny for that direction.
 - TCP and UDP rules use numeric destination ports, named destination ports,

@@ -73,7 +73,7 @@ func TestContinuityRejectsProhibitedConnections(t *testing.T) {
 	prohibited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }))
 	defer prohibited.Close()
 	var output bytes.Buffer
-	if err := runContinuityProbe(prohibited.URL, allowed.URL, 5*time.Millisecond, 50*time.Millisecond, time.Second, "", &output); err == nil {
+	if err := runClassificationProbe(prohibited.URL, allowed.URL, 5*time.Millisecond, 50*time.Millisecond, time.Second, "", "", &output); err == nil {
 		t.Fatal("a prohibited TCP connection was accepted because its response was not ok")
 	}
 }
@@ -90,7 +90,7 @@ func TestContinuityRequiresAllowedControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	if err := runContinuityProbe(closedTarget, closedTarget, 5*time.Millisecond, 20*time.Millisecond, time.Second, stop, &output); err == nil {
+	if err := runClassificationProbe(closedTarget, closedTarget, 5*time.Millisecond, 20*time.Millisecond, time.Second, stop, "", &output); err == nil {
 		t.Fatal("an idle or broken allowed control was accepted")
 	}
 }

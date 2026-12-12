@@ -215,12 +215,6 @@ func (r *LinuxReader) Available() bool {
 	return r.flowMap != nil
 }
 
-// CreateFlowReader creates a flow reader for the given eBPF flow_events map.
-// This is the entry point for platform-specific reader creation.
-func CreateFlowReader(flowEventsMap *ebpf.Map) (FlowReader, error) {
-	return NewLinuxReader(flowEventsMap)
-}
-
 func linuxMonotonicNS() int64 {
 	var now unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &now); err != nil {

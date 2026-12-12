@@ -146,18 +146,6 @@ func parseEngineRawEvent(data []byte) RawFlowEvent {
 	return event
 }
 
-// FlowStats provides aggregate statistics about flow events.
-type FlowStats struct {
-	TotalEvents    uint64
-	AllowedEvents  uint64
-	BlockedEvents  uint64
-	EgressEvents   uint64
-	IngressEvents  uint64
-	EventsPerSec   float64
-	LastEventTime  time.Time
-	MonitorStarted time.Time
-}
-
 // FlowFilter defines criteria for filtering flow events.
 type FlowFilter struct {
 	Action    string // "allowed", "blocked", or empty for all

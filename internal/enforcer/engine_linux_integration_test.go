@@ -78,7 +78,7 @@ func TestLinuxEnginePublishesLifecycleStatus(t *testing.T) {
 	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
 	zero := uint32(0)
 	var status bpfAgentStatus
-	if err := engine.AgentStatusMap().Lookup(&zero, &status); err != nil {
+	if err := engine.store.maps[engineAgentStatusPinName].Lookup(&zero, &status); err != nil {
 		t.Fatalf("read starting agent status: %v", err)
 	}
 	if status.SchemaVersion != engineAgentStatusSchema || status.LifecycleState != engineStateStarting || status.AgentEpoch != 42 || status.HeartbeatNS == 0 {
@@ -89,7 +89,7 @@ func TestLinuxEnginePublishesLifecycleStatus(t *testing.T) {
 		t.Fatalf("apply policy: %v", err)
 	}
 	var enforcing bpfAgentStatus
-	if err := engine.AgentStatusMap().Lookup(&zero, &enforcing); err != nil {
+	if err := engine.store.maps[engineAgentStatusPinName].Lookup(&zero, &enforcing); err != nil {
 		t.Fatalf("read enforcing agent status: %v", err)
 	}
 	if enforcing.SchemaVersion != engineAgentStatusSchema || enforcing.LifecycleState != engineStateEnforcing || enforcing.AgentEpoch != 42 || enforcing.HeartbeatNS == 0 {
@@ -175,8 +175,8 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 	if err := engine.Apply(context.Background(), initial); err != nil {
 		t.Fatalf("apply initial policy: %v", err)
 	}
-	stableMaps := snapshotEngineMaps(engine)
-	flowMap := engine.FlowEventsMap()
+	stableMaps := snapshotEngineMaps(t, engine)
+	flowMap := engine.store.maps[engineFlowEventsPinName]
 	reader, err := ringbuf.NewReader(flowMap)
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
@@ -192,8 +192,8 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 	event = readFlowEvent(t, reader, deniedPort, flow.ProtocolUDP, flow.DirectionEgress, 2*time.Second)
 	assertEngineDecision(t, event, flow.ActionBlocked, flow.ReasonDefaultDeny, 1, selectedID)
 	assertEngineUDPDelivery(t, deniedListener, false)
-	assertEngineDecisionCountAtLeast(t, engine.DecisionCountsMap(), flow.ReasonRule, flow.DirectionEgress, flow.ActionAllowed, 1)
-	assertEngineDecisionCountAtLeast(t, engine.DecisionCountsMap(), flow.ReasonDefaultDeny, flow.DirectionEgress, flow.ActionBlocked, 1)
+	assertEngineDecisionCountAtLeast(t, engine.store.maps["decision_counts"], flow.ReasonRule, flow.DirectionEgress, flow.ActionAllowed, 1)
+	assertEngineDecisionCountAtLeast(t, engine.store.maps["decision_counts"], flow.ReasonDefaultDeny, flow.DirectionEgress, flow.ActionBlocked, 1)
 
 	// Descendants inherit both the program and the selected attachment identity.
 	runUDPSendHelperInCgroup(t, selectedChild, fmt.Sprintf("127.0.0.1:%d", deniedPort))
@@ -220,7 +220,7 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 		t.Fatalf("apply quarantine candidate: %v", err)
 	}
 	assertEngineMapsStable(t, engine, stableMaps)
-	if engine.FlowEventsMap() != flowMap {
+	if engine.store.maps[engineFlowEventsPinName] != flowMap {
 		t.Fatal("flow ring map changed across policy updates")
 	}
 	runUDPSendHelperInCgroup(t, selected, fmt.Sprintf("127.0.0.1:%d", allowedPort))
@@ -252,11 +252,11 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 	event = readFlowEvent(t, reader, allowedPort, flow.ProtocolUDP, flow.DirectionEgress, 2*time.Second)
 	assertEngineDecision(t, event, flow.ActionAllowed, flow.ReasonSelfBypass, 4, selectedID)
 	assertEngineUDPDelivery(t, allowedListener, true)
-	assertEngineDecisionCountAtLeast(t, engine.DecisionCountsMap(), flow.ReasonRule, flow.DirectionEgress, flow.ActionAllowed, 1)
-	assertEngineDecisionCountAtLeast(t, engine.DecisionCountsMap(), flow.ReasonDefaultDeny, flow.DirectionEgress, flow.ActionBlocked, 1)
-	assertEngineDecisionCountAtLeast(t, engine.DecisionCountsMap(), flow.ReasonQuarantine, flow.DirectionEgress, flow.ActionBlocked, 1)
-	assertEngineDecisionCountAtLeast(t, engine.DecisionCountsMap(), flow.ReasonNodeBypass, flow.DirectionEgress, flow.ActionAllowed, 1)
-	assertEngineDecisionCountAtLeast(t, engine.DecisionCountsMap(), flow.ReasonSelfBypass, flow.DirectionEgress, flow.ActionAllowed, 1)
+	assertEngineDecisionCountAtLeast(t, engine.store.maps["decision_counts"], flow.ReasonRule, flow.DirectionEgress, flow.ActionAllowed, 1)
+	assertEngineDecisionCountAtLeast(t, engine.store.maps["decision_counts"], flow.ReasonDefaultDeny, flow.DirectionEgress, flow.ActionBlocked, 1)
+	assertEngineDecisionCountAtLeast(t, engine.store.maps["decision_counts"], flow.ReasonQuarantine, flow.DirectionEgress, flow.ActionBlocked, 1)
+	assertEngineDecisionCountAtLeast(t, engine.store.maps["decision_counts"], flow.ReasonNodeBypass, flow.DirectionEgress, flow.ActionAllowed, 1)
+	assertEngineDecisionCountAtLeast(t, engine.store.maps["decision_counts"], flow.ReasonSelfBypass, flow.DirectionEgress, flow.ActionAllowed, 1)
 }
 
 func TestLinuxEnginePolicyDeletionRemovesSelectedContribution(t *testing.T) {
@@ -272,7 +272,7 @@ func TestLinuxEnginePolicyDeletionRemovesSelectedContribution(t *testing.T) {
 	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, allowedPort)); err != nil {
 		t.Fatalf("apply selected policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -341,7 +341,7 @@ func TestLinuxEnginePolicyDeletionPreservesRemainingContribution(t *testing.T) {
 	if err := engine.Apply(context.Background(), combined); err != nil {
 		t.Fatalf("apply combined policy contributions: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -396,7 +396,7 @@ func TestLinuxEngineIngressDirectionSpecificDeny(t *testing.T) {
 	if got := set.Subjects[0].Isolated; got != policy.DirectionIngress {
 		t.Fatalf("compiled isolation mask = %d, want ingress only", got)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -483,7 +483,7 @@ func TestLinuxEngineRejectsIPv6ForIsolatedSubject(t *testing.T) {
 	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, uint16(port))); err != nil {
 		t.Fatalf("apply IPv4-only policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -510,7 +510,7 @@ func TestLinuxEngineRejectsUnsupportedProtocolBeforeNodeAndSelfBypass(t *testing
 	if err := engine.Apply(context.Background(), set); err != nil {
 		t.Fatalf("apply unsupported-protocol policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -533,7 +533,7 @@ func TestLinuxEngineRejectsUnsupportedProtocolOnIngress(t *testing.T) {
 	if err := engine.Apply(context.Background(), set); err != nil {
 		t.Fatalf("apply ingress unsupported-protocol policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -558,7 +558,7 @@ func TestLinuxEngineRejectsIPv4FragmentsForIsolatedSubject(t *testing.T) {
 	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, 80)); err != nil {
 		t.Fatalf("apply IPv4-only policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -600,7 +600,7 @@ func TestLinuxEngineRejectsMalformedIPv4ForIsolatedSubject(t *testing.T) {
 	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, 80)); err != nil {
 		t.Fatalf("apply IPv4-only policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -674,8 +674,8 @@ func TestLinuxEngineFlowEventRateLimitPersistsAcrossPolicyEpochs(t *testing.T) {
 	}
 	runUDPSendHelperInCgroup(t, cgroup, fmt.Sprintf("127.0.0.1:%d", port))
 	assertEngineUDPDelivery(t, listener, true)
-	assertEngineEventDropCountAtLeast(t, engine.EventDropsMap(), 0, 1)
-	assertEngineEpochEventDropCountAtLeast(t, engine.EpochEventDropsMap(), 2, 0, 1)
+	assertEngineEventDropCountAtLeast(t, engine.store.maps["event_drops"], 0, 1)
+	assertEngineEpochEventDropCountAtLeast(t, engine.store.maps["event_drop_epoch_counts"], 2, 0, 1)
 }
 
 func TestLinuxEngineAllowsReplyTrafficWithinPolicyEpoch(t *testing.T) {
@@ -689,7 +689,7 @@ func TestLinuxEngineAllowsReplyTrafficWithinPolicyEpoch(t *testing.T) {
 	if err := engine.Apply(context.Background(), engineReplyPolicySet(t, cgroupID, serverPort)); err != nil {
 		t.Fatalf("apply request policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -825,7 +825,7 @@ func testLinuxEngineAllowsTCPReplyTraffic(t *testing.T, wildcardBits uint8) {
 	if err := engine.Apply(context.Background(), set); err != nil {
 		t.Fatalf("apply TCP request policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -889,7 +889,7 @@ func TestLinuxEngineReplyStateExpiresAcrossReusedSlot(t *testing.T) {
 	if err := engine.Apply(context.Background(), set); err != nil {
 		t.Fatalf("apply initial policy: %v", err)
 	}
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -969,7 +969,7 @@ func TestLinuxEngineConcurrentTrafficSeesCompletePolicyEpoch(t *testing.T) {
 		t.Fatalf("apply initial policy: %v", err)
 	}
 	assertEngineRuleSnapshot(t, engine, policyA)
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -1148,7 +1148,7 @@ func TestLinuxEngineRealCandidateAttachFailurePreservesActivePolicy(t *testing.T
 	candidateCgroup := createSubCgroup(t, parent, "candidate")
 	candidateID := mustCgroupID(t, candidateCgroup)
 	cgroupPaths[candidateID] = candidateCgroup
-	reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
 	}
@@ -1224,7 +1224,7 @@ func TestLinuxEngineKernelMapWriteFailurePreservesActivePackets(t *testing.T) {
 			if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, oldPort)); err != nil {
 				t.Fatalf("apply active policy: %v", err)
 			}
-			reader, err := ringbuf.NewReader(engine.FlowEventsMap())
+			reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 			if err != nil {
 				t.Fatalf("create flow event reader: %v", err)
 			}
@@ -1400,7 +1400,7 @@ func TestLinuxEngineRepeatedApplyCloseReleasesOwnedResources(t *testing.T) {
 	paths := map[uint64]string{cgroupID: cgroup}
 	for cycle := range 3 {
 		engine := newLinuxEngineForTest(t, paths)
-		stableMaps := snapshotEngineMaps(engine)
+		stableMaps := snapshotEngineMaps(t, engine)
 		for update := range 6 {
 			port := uint16(10_000 + cycle*10 + update)
 			if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, port)); err != nil {
@@ -1777,31 +1777,27 @@ func compileEngineTestPolicySetWithProtocol(
 	return result.PolicySet
 }
 
-type namedEngineMap struct {
-	name string
-	mapP *ebpf.Map
-}
-
-func snapshotEngineMaps(engine *LinuxEngine) []namedEngineMap {
-	return []namedEngineMap{
-		{name: "flow_events", mapP: engine.FlowEventsMap()},
-		{name: "decision_counts", mapP: engine.DecisionCountsMap()},
-		{name: "decision_epoch_counts", mapP: engine.EpochDecisionCountsMap()},
-		{name: "event_drops", mapP: engine.EventDropsMap()},
-		{name: "event_drop_epoch_counts", mapP: engine.EpochEventDropsMap()},
-		{name: "agent_status", mapP: engine.AgentStatusMap()},
-	}
-}
-
-func assertEngineMapsStable(t *testing.T, engine *LinuxEngine, want []namedEngineMap) {
+func snapshotEngineMaps(t *testing.T, engine *LinuxEngine) map[string]*ebpf.Map {
 	t.Helper()
-	got := snapshotEngineMaps(engine)
-	if len(got) != len(want) {
-		t.Fatalf("engine map count changed from %d to %d", len(want), len(got))
+	stable := make(map[string]*ebpf.Map)
+	for _, name := range []string{
+		engineFlowEventsPinName, "decision_counts", "decision_epoch_counts",
+		"event_drops", "event_drop_epoch_counts", engineAgentStatusPinName,
+	} {
+		m := engine.store.maps[name]
+		if m == nil {
+			t.Fatalf("missing engine map %q", name)
+		}
+		stable[name] = m
 	}
-	for i := range want {
-		if got[i].name != want[i].name || got[i].mapP != want[i].mapP {
-			t.Fatalf("engine map %q was replaced across policy update", want[i].name)
+	return stable
+}
+
+func assertEngineMapsStable(t *testing.T, engine *LinuxEngine, want map[string]*ebpf.Map) {
+	t.Helper()
+	for name, m := range want {
+		if engine.store.maps[name] != m {
+			t.Fatalf("engine map %q was replaced across policy update", name)
 		}
 	}
 }

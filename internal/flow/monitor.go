@@ -25,7 +25,6 @@ type Monitor struct {
 	stopCh        chan struct{}
 	subscribers   map[uint64]*subscriber
 	nextSubID     uint64
-	stats         FlowStats
 	reader        FlowReader // Platform-specific reader
 	readerErr     error
 	readerInvoked bool
@@ -107,7 +106,6 @@ func (m *Monitor) Start(ctx context.Context) error {
 	m.readerDone = readerDone
 	readerCtx, readerCancel := context.WithCancel(ctx)
 	m.readerCancel = readerCancel
-	m.stats.MonitorStarted = time.Now()
 	// Capture stopCh under lock to avoid race with Stop()
 	stopCh := m.stopCh
 	m.mu.Unlock()
@@ -226,16 +224,9 @@ func (m *Monitor) Err() error {
 	return m.readerErr
 }
 
-// Subscribe returns a channel that receives flow events. The monitor must
-// already be running; use SubscribeBeforeStart when a subscriber must be
-// registered before the reader is started.
-func (m *Monitor) Subscribe(ctx context.Context) <-chan FlowEvent {
-	return m.SubscribeWithDrops(ctx, false, nil)
-}
-
 // SubscribeBeforeStart registers a subscriber before Start launches the
 // reader. This prevents fast readers from dropping startup events between
-// Start and a subsequent Subscribe call. It is closed if the monitor has
+// Start and a later subscription. It is closed if the monitor has
 // already been stopped.
 func (m *Monitor) SubscribeBeforeStart(ctx context.Context) <-chan FlowEvent {
 	return m.SubscribeWithDrops(ctx, true, nil)
@@ -291,28 +282,6 @@ func (m *Monitor) SubscribeWithDrops(ctx context.Context, allowBeforeStart bool,
 	return ch
 }
 
-// GetStats returns current flow statistics.
-func (m *Monitor) GetStats() FlowStats {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	stats := m.stats
-	if !stats.MonitorStarted.IsZero() {
-		elapsed := time.Since(stats.MonitorStarted).Seconds()
-		if elapsed > 0 {
-			stats.EventsPerSec = float64(stats.TotalEvents) / elapsed
-		}
-	}
-	return stats
-}
-
-// IsRunning returns true if the monitor is actively running.
-func (m *Monitor) IsRunning() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.running
-}
-
 // processEvents converts raw events and distributes to subscribers.
 func (m *Monitor) processEvents(ctx context.Context, rawEvents <-chan RawFlowEvent, bootTime time.Time, stopCh <-chan struct{}, runGeneration uint64) {
 	discarded := 0
@@ -356,7 +325,7 @@ func (m *Monitor) processEvents(ctx context.Context, rawEvents <-chan RawFlowEve
 
 			event := observeFlowEvent(raw, bootTime, time.Now(), uptimeNsFunc())
 
-			// Keep the generation check, stats update, and non-blocking
+			// Keep the generation check and non-blocking
 			// broadcast under one lock. A stale processor from a previous
 			// run must not deliver into the replacement run after Stop/start.
 			m.mu.Lock()
@@ -364,18 +333,6 @@ func (m *Monitor) processEvents(ctx context.Context, rawEvents <-chan RawFlowEve
 				m.mu.Unlock()
 				discarded++
 				return
-			}
-			m.stats.TotalEvents++
-			m.stats.LastEventTime = event.Timestamp
-			if event.Action == "allowed" {
-				m.stats.AllowedEvents++
-			} else {
-				m.stats.BlockedEvents++
-			}
-			if event.Direction == "egress" {
-				m.stats.EgressEvents++
-			} else {
-				m.stats.IngressEvents++
 			}
 			for _, sub := range m.subscribers {
 				if !sub.closed {

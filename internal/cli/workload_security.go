@@ -11,15 +11,7 @@ import (
 // future-Pod contract. AF_PACKET traffic bypasses cgroup_skb hooks entirely.
 // Host-network Pods are outside the enforcement contract; terminal Pods no
 // longer own their network namespaces or peer addresses.
-func validatePacketSocketIsolation(pods []corev1.Pod) error {
-	refs := make([]*corev1.Pod, len(pods))
-	for i := range pods {
-		refs[i] = &pods[i]
-	}
-	return validatePacketSocketIsolationRefs(refs)
-}
-
-func validatePacketSocketIsolationRefs(pods []*corev1.Pod) error {
+func validatePacketSocketIsolation(pods []*corev1.Pod) error {
 	for _, pod := range pods {
 		if err := validatePacketSocketPod(pod); err != nil {
 			return err

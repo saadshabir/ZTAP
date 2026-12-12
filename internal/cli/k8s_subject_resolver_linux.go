@@ -115,14 +115,6 @@ func parseContainerdContainerID(raw string) (string, error) {
 	return strings.ToLower(containerID), nil
 }
 
-func cgroupIDFromPath(path string) (uint64, error) {
-	identity, err := cgroupFilesystemIdentityForPath(path)
-	if err != nil {
-		return 0, err
-	}
-	return identity.inode, nil
-}
-
 func cgroupFilesystemIdentityForPath(path string) (cgroupFilesystemIdentity, error) {
 	fi, err := os.Stat(path)
 	if err != nil {

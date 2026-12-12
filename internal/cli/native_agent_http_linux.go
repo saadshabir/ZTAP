@@ -64,10 +64,6 @@ type nativeAgentHealthResponse struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-func startNativeAgentHTTP(listen string) (*nativeAgentHTTP, error) {
-	return startNativeAgentHTTPWithListener(listen, nil)
-}
-
 func startNativeAgentHTTPWithListener(listen string, supplied net.Listener) (*nativeAgentHTTP, error) {
 	if strings.TrimSpace(listen) == "" {
 		listen = ":9090"

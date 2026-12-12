@@ -6,7 +6,6 @@ import "net"
 // Kubernetes agent, including its unauthenticated health and metrics listener.
 type NativeAgentOptions struct {
 	NodeName   string
-	Kubeconfig string
 	CgroupRoot string
 	BPFFSRoot  string
 	RunDir     string

@@ -152,81 +152,6 @@ type bpfAgentStatus struct {
 	HeartbeatNS    uint64
 }
 
-// RemoveStalePins is retained for migration of the process-owned status pins.
-// It refuses durable installations. Startup uses validated recovery, and
-// intentional removal of a durable installation uses RemoveEnforcement.
-func RemoveStalePins(bpffsRoot string) (resultErr error) {
-	root, err := absoluteDirectoryPath(bpffsRoot, "/sys/fs/bpf")
-	if err != nil {
-		return err
-	}
-	pinDirectory := filepath.Join(root, "ztap")
-	rootFD, err := openEngineDirectoryNoFollow(root, "ZTAP bpffs root")
-	if err != nil {
-		return fmt.Errorf("open ZTAP bpffs root: %w", err)
-	}
-	defer func() {
-		if err := unix.Close(rootFD); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close ZTAP bpffs root: %w", err))
-		}
-	}()
-
-	pinDirectoryFD, err := unix.Openat(rootFD, "ztap", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) ||
-			(errors.Is(err, unix.ENOTDIR) && engineEntryIsSymlinkAt(rootFD, "ztap")) {
-			return fmt.Errorf("ZTAP bpffs path %q is a symlink", pinDirectory)
-		}
-		if errors.Is(err, unix.ENOTDIR) {
-			return fmt.Errorf("ZTAP bpffs path %q is not a directory", pinDirectory)
-		}
-		return fmt.Errorf("open ZTAP bpffs directory: %w", err)
-	}
-	defer func() {
-		if err := unix.Close(pinDirectoryFD); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close ZTAP bpffs directory: %w", err))
-		}
-	}()
-	var durableStat unix.Stat_t
-	if err := unix.Fstatat(pinDirectoryFD, durableMetadataPin, &durableStat, unix.AT_SYMLINK_NOFOLLOW); err == nil {
-		return errors.New("durable enforcement is present; use explicit enforcement cleanup")
-	} else if !errors.Is(err, unix.ENOENT) {
-		return err
-	}
-
-	for _, name := range []string{engineFlowEventsPinName, engineAgentStatusPinName} {
-		if err := removeOwnedEnginePinAt(pinDirectoryFD, name); err != nil {
-			return fmt.Errorf("remove stale ZTAP pin %q: %w", filepath.Join(pinDirectory, name), err)
-		}
-	}
-	return nil
-}
-
-// removeOwnedEnginePin removes one stable path without treating a real
-// directory at that name as an owned eBPF pin. The parent directory is
-// traversed without following any component, and the entry is inspected and
-// unlinked relative to that descriptor.
-func removeOwnedEnginePin(path string) (resultErr error) {
-	parent := filepath.Dir(path)
-	name := filepath.Base(path)
-	directoryFD, err := openEngineDirectoryNoFollow(parent, "pin directory")
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return fmt.Errorf("open pin directory: %w", err)
-	}
-	defer func() {
-		if err := unix.Close(directoryFD); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close pin directory: %w", err))
-		}
-	}()
-	return removeOwnedEnginePinAt(directoryFD, name)
-}
-
 func removeOwnedEnginePinAt(directoryFD int, name string) error {
 	var info unix.Stat_t
 	if err := unix.Fstatat(directoryFD, name, &info, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -248,14 +173,6 @@ func removeOwnedEnginePinAt(directoryFD int, name string) error {
 // for Kubernetes. The caller must hold the node lock for its entire lifetime.
 func NewLinuxEngine(ctx context.Context, options LinuxEngineOptions) (*LinuxEngine, error) {
 	return newPersistentLinuxEngine(ctx, options)
-}
-
-func ensureEnginePinDirectory(root string) error {
-	pinDirectory, err := openOrCreateEnginePinDirectory(root)
-	if err != nil {
-		return err
-	}
-	return pinDirectory.Close()
 }
 
 func openOrCreateEnginePinDirectory(root string) (result *os.File, resultErr error) {
@@ -303,30 +220,6 @@ func openOrCreateEnginePinDirectory(root string) (result *os.File, resultErr err
 		return nil, errors.New("create ZTAP bpffs directory handle")
 	}
 	return pinDirectory, nil
-}
-
-func (e *LinuxEngine) FlowEventsMap() *ebpf.Map {
-	return e.store.maps["flow_events"]
-}
-
-func (e *LinuxEngine) DecisionCountsMap() *ebpf.Map {
-	return e.store.maps["decision_counts"]
-}
-
-func (e *LinuxEngine) EpochDecisionCountsMap() *ebpf.Map {
-	return e.store.maps["decision_epoch_counts"]
-}
-
-func (e *LinuxEngine) EventDropsMap() *ebpf.Map {
-	return e.store.maps["event_drops"]
-}
-
-func (e *LinuxEngine) EpochEventDropsMap() *ebpf.Map {
-	return e.store.maps["event_drop_epoch_counts"]
-}
-
-func (e *LinuxEngine) AgentStatusMap() *ebpf.Map {
-	return e.store.maps["agent_status"]
 }
 
 // MetricsSnapshot reads the stable aggregate counters without consuming the
@@ -1011,17 +904,6 @@ func rejectIncompatibleCgroupProgram(cgroup *os.File, attach ebpf.AttachType, ex
 		}
 	}
 	return nil
-}
-
-func validateCgroupTarget(root, target string, expectedID uint64) (string, error) {
-	cgroup, resolved, err := openValidatedCgroup(root, target, expectedID)
-	if err != nil {
-		return "", err
-	}
-	if err := cgroup.Close(); err != nil {
-		return "", fmt.Errorf("close validated cgroup %q: %w", resolved, err)
-	}
-	return resolved, nil
 }
 
 func openValidatedCgroup(root, target string, expectedID uint64) (*os.File, string, error) {

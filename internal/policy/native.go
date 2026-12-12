@@ -121,20 +121,6 @@ type NativeNetworkPolicy struct {
 	FieldPrefix    string
 }
 
-// EffectivePolicyTypes applies the Kubernetes NetworkPolicy defaulting rules
-// used by the streamlined compiler. Ingress is selected when policyTypes is
-// omitted; Egress is additionally selected when egress rules are present.
-func (p NativeNetworkPolicy) EffectivePolicyTypes() []string {
-	if p.Spec == nil || p.Spec.PolicyTypes == nil {
-		if p.Spec != nil && len(p.Spec.Egress) > 0 {
-			return []string{"Ingress", "Egress"}
-		}
-		return []string{"Ingress"}
-	}
-	result := append([]string(nil), (*p.Spec.PolicyTypes)...)
-	return result
-}
-
 // NativeValidationError describes invalid or unsupported policy content. It
 // intentionally carries a stable field path and source location so the CLI
 // can report actionable errors without printing the source document.
@@ -1067,11 +1053,8 @@ func ExpandNativeIPBlock(block NativeIPBlock) ([]netip.Prefix, error) {
 		if !except.Addr().Is4() {
 			return nil, fmt.Errorf("except[%d] must be IPv4", i)
 		}
-		if !prefixContainsPrefix(base, except) {
-			return nil, fmt.Errorf("except[%d] must be within cidr", i)
-		}
-		if except.Bits() < base.Bits() {
-			return nil, fmt.Errorf("except[%d] must be within cidr", i)
+		if except.Bits() <= base.Bits() || !base.Contains(except.Addr()) {
+			return nil, fmt.Errorf("except[%d] must be within cidr and have a longer prefix", i)
 		}
 		start, end := nativePrefixRange(except)
 		excluded = append(excluded, addressRange{start: start, end: end})
@@ -1122,10 +1105,6 @@ func ExpandNativeIPBlock(block NativeIPBlock) ([]netip.Prefix, error) {
 		return prefixes[i].Addr().Less(prefixes[j].Addr())
 	})
 	return prefixes, nil
-}
-
-func prefixContainsPrefix(container, candidate netip.Prefix) bool {
-	return container.Bits() <= candidate.Bits() && container.Contains(candidate.Addr())
 }
 
 func nativePrefixRange(prefix netip.Prefix) (uint64, uint64) {

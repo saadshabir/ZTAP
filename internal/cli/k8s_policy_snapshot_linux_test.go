@@ -68,8 +68,8 @@ func TestResolutionSnapshotPreservesDestinationPortDeclarations(t *testing.T) {
 		},
 	}
 	resolver := newK8sSubjectResolver(t.TempDir())
-	input, err := resolver.BuildResolutionSnapshot("node-a", &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
-		[]corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}}, []corev1.Pod{pod})
+	input, err := resolver.buildResolutionSnapshot("node-a", &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
+		[]*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}}, []*corev1.Pod{&pod})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,14 +292,16 @@ func TestNativePolicySnapshotCorrectsAndDeletesRejectedPolicyWithoutRestart(t *t
 	goodUID := types.UID("6b7c8d9e-291d-4c16-9ca1-709384c3a4b2")
 	makeCgroup(badContainerID, badUID)
 	makeCgroup(goodContainerID, goodUID)
-	badCgroupID, err := cgroupIDFromPath(fixturePath(badContainerID, badUID))
+	badIdentity, err := cgroupFilesystemIdentityForPath(fixturePath(badContainerID, badUID))
 	if err != nil {
 		t.Fatalf("stat bad cgroup fixture: %v", err)
 	}
-	goodCgroupID, err := cgroupIDFromPath(fixturePath(goodContainerID, goodUID))
+	badCgroupID := badIdentity.inode
+	goodIdentity, err := cgroupFilesystemIdentityForPath(fixturePath(goodContainerID, goodUID))
 	if err != nil {
 		t.Fatalf("stat good cgroup fixture: %v", err)
 	}
+	goodCgroupID := goodIdentity.inode
 
 	policyIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
@@ -877,11 +879,11 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 			{Type: corev1.NodeInternalIP, Address: "192.0.2.10"},
 		}},
 	}
-	namespaces := []corev1.Namespace{
+	namespaces := []*corev1.Namespace{
 		{ObjectMeta: metav1.ObjectMeta{Name: "trusted", Labels: map[string]string{"tenant": "trusted"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "local", Labels: map[string]string{"tenant": "local"}}},
 	}
-	pods := []corev1.Pod{
+	pods := []*corev1.Pod{
 		{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "local", Name: "api", UID: podUID, Labels: map[string]string{"app": "api"}},
 			Spec:       corev1.PodSpec{NodeName: "node-a"},
@@ -902,7 +904,7 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 		},
 	}
 
-	input, err := resolver.BuildResolutionSnapshot("node-a", node, namespaces, pods)
+	input, err := resolver.buildResolutionSnapshot("node-a", node, namespaces, pods)
 	if err != nil {
 		t.Fatalf("BuildResolutionSnapshot failed: %v", err)
 	}
@@ -928,10 +930,11 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 	if len(localPod.CgroupIDs) != 1 {
 		t.Fatalf("local cgroup IDs = %v, want one", localPod.CgroupIDs)
 	}
-	wantID, err := cgroupIDFromPath(cgroupPath)
+	wantIdentity, err := cgroupFilesystemIdentityForPath(cgroupPath)
 	if err != nil {
 		t.Fatalf("stat cgroup fixture: %v", err)
 	}
+	wantID := wantIdentity.inode
 	if localPod.CgroupIDs[0] != wantID {
 		t.Fatalf("local cgroup ID = %d, want %d", localPod.CgroupIDs[0], wantID)
 	}
@@ -958,7 +961,7 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 	if err := os.RemoveAll(cgroupPath); err != nil {
 		t.Fatalf("remove cgroup fixture: %v", err)
 	}
-	invalidated, err := resolver.BuildResolutionSnapshot("node-a", node, namespaces, pods[:1])
+	invalidated, err := resolver.buildResolutionSnapshot("node-a", node, namespaces, pods[:1])
 	if err != nil {
 		t.Fatalf("BuildResolutionSnapshot after cgroup removal failed: %v", err)
 	}
@@ -996,7 +999,7 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 	}
 
 	// A replacement snapshot drops paths for subjects no longer present.
-	if _, err := resolver.BuildResolutionSnapshot("node-a", node, namespaces, pods[1:]); err != nil {
+	if _, err := resolver.buildResolutionSnapshot("node-a", node, namespaces, pods[1:]); err != nil {
 		t.Fatalf("BuildResolutionSnapshot after pod removal failed: %v", err)
 	}
 	if _, err := resolver.ResolveCgroupPath(context.Background(), wantID); err == nil {
@@ -1006,13 +1009,13 @@ func TestBuildResolutionSnapshotProducesCompilerFactsAndCgroupPaths(t *testing.T
 
 func TestBuildResolutionSnapshotRequiresMatchingLocalNode(t *testing.T) {
 	resolver := newK8sSubjectResolver(t.TempDir())
-	if _, err := resolver.BuildResolutionSnapshot("node-a", nil, nil, nil); err == nil {
+	if _, err := resolver.buildResolutionSnapshot("node-a", nil, nil, nil); err == nil {
 		t.Fatal("BuildResolutionSnapshot accepted a missing node")
 	}
-	if _, err := resolver.BuildResolutionSnapshot("node-a", &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}}, nil, nil); err == nil {
+	if _, err := resolver.buildResolutionSnapshot("node-a", &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}}, nil, nil); err == nil {
 		t.Fatal("BuildResolutionSnapshot accepted a different node")
 	}
-	if _, err := resolver.BuildResolutionSnapshot("", &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}, nil, nil); err == nil {
+	if _, err := resolver.buildResolutionSnapshot("", &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}, nil, nil); err == nil {
 		t.Fatal("BuildResolutionSnapshot accepted an empty local node name")
 	}
 }
@@ -1025,7 +1028,7 @@ func TestBuildResolutionSnapshotMarksUnresolvedRunningContainerAndBlocksApply(t 
 			Type: corev1.NodeInternalIP, Address: "192.0.2.10",
 		}}},
 	}
-	pods := []corev1.Pod{{
+	pods := []*corev1.Pod{{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default", Name: "api", UID: types.UID("2b6a3c84-291d-4c16-9ca1-709384c3a4b2"), Labels: map[string]string{"app": "api"},
 		},
@@ -1039,10 +1042,10 @@ func TestBuildResolutionSnapshotMarksUnresolvedRunningContainerAndBlocksApply(t 
 		},
 	}}
 
-	input, err := resolver.BuildResolutionSnapshot(
+	input, err := resolver.buildResolutionSnapshot(
 		"node-a",
 		node,
-		[]corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}},
+		[]*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}},
 		pods,
 	)
 	if err != nil {
@@ -1077,7 +1080,7 @@ func TestBuildResolutionSnapshotMarksUnresolvedRunningContainerAndBlocksApply(t 
 
 func TestBuildResolutionSnapshotTreatsRunningContainerWithoutIDAsPending(t *testing.T) {
 	resolver := newK8sSubjectResolver(t.TempDir())
-	input, err := resolver.BuildResolutionSnapshot(
+	input, err := resolver.buildResolutionSnapshot(
 		"node-a",
 		&corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
@@ -1085,8 +1088,8 @@ func TestBuildResolutionSnapshotTreatsRunningContainerWithoutIDAsPending(t *test
 				Type: corev1.NodeInternalIP, Address: "192.0.2.10",
 			}}},
 		},
-		[]corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}},
-		[]corev1.Pod{{
+		[]*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "default"}}},
+		[]*corev1.Pod{{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "api", Labels: map[string]string{"app": "api"}},
 			Spec:       corev1.PodSpec{NodeName: "node-a"},
 			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
@@ -1154,7 +1157,7 @@ func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
 		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.1"}}}}
 	build := func() policy.ResolutionInput {
 		t.Helper()
-		input, err := resolver.BuildResolutionSnapshot(node.Name, node, []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}}}, []corev1.Pod{pod})
+		input, err := resolver.buildResolutionSnapshot(node.Name, node, []*corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: pod.Namespace}}}, []*corev1.Pod{&pod})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1181,7 +1184,7 @@ func testStaticPodResolution(t *testing.T, source, runtimeUID string) {
 	if err := resolver.ValidateWorkloadIdentity(t.Context(), owner); err != nil {
 		t.Fatalf("mirror recreation invalidated committed runtime owner: %v", err)
 	}
-	if _, err := resolver.BuildResolutionSnapshot(node.Name, node, nil, []corev1.Pod{*original, pod}); err == nil {
+	if _, err := resolver.buildResolutionSnapshot(node.Name, node, nil, []*corev1.Pod{original, &pod}); err == nil {
 		t.Fatal("accepted two mirror objects claiming the same cgroup")
 	}
 	// Recheck the annotations even on a cache hit for the same API UID.
@@ -1356,7 +1359,7 @@ func TestTerminalPeersCannotAuthorizeReusedIPs(t *testing.T) {
 				Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "192.0.2.10"}}},
 			}
 			namespace := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
-			pods := []corev1.Pod{
+			pods := []*corev1.Pod{
 				{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "api", Labels: map[string]string{"app": "api"}},
 					Spec: corev1.PodSpec{NodeName: "node-a"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2"}},
 				{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "old-trusted-job", Labels: map[string]string{"app": "trusted"}},
@@ -1364,7 +1367,7 @@ func TestTerminalPeersCannotAuthorizeReusedIPs(t *testing.T) {
 				{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "new-untrusted", Labels: map[string]string{"app": "untrusted"}},
 					Spec: corev1.PodSpec{NodeName: "node-b"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.3"}},
 			}
-			input, err := resolver.BuildResolutionSnapshot("node-a", node, []corev1.Namespace{namespace}, pods)
+			input, err := resolver.buildResolutionSnapshot("node-a", node, []*corev1.Namespace{&namespace}, pods)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -239,11 +239,6 @@ func validateHostedResourceEvidence(path string) error {
 	return nil
 }
 
-func validateHostedResourceSamples(path, text string) error {
-	_, err := parseHostedResourceSamples(path, text)
-	return err
-}
-
 type hostedResourceSample struct {
 	StartCPUUsec       uint64
 	EndCPUUsec         uint64
