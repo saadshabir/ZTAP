@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/saadshabir/ZTAP/internal/policy"
@@ -13,12 +14,13 @@ import (
 type recordingNativeEngine struct {
 	applyCalls int
 	applied    policy.PolicySet
+	owners     map[uint64]WorkloadIdentity
 	err        error
 }
 
-func (e *recordingNativeEngine) Apply(_ context.Context, set policy.PolicySet) error {
+func (e *recordingNativeEngine) Apply(_ context.Context, candidate Candidate) error {
 	e.applyCalls++
-	e.applied = set
+	e.applied, e.owners = candidate.Policy, candidate.Owners
 	return e.err
 }
 
@@ -27,17 +29,20 @@ func (*recordingNativeEngine) Close() error { return nil }
 func TestReconcileNativePolicySnapshotCompilesAndAppliesCompleteSet(t *testing.T) {
 	engine := &recordingNativeEngine{}
 	policies := []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}
-	input := policy.ResolutionInput{
-		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
-		Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
-		Pods: []policy.ResolvedPod{{
-			Namespace: "default",
-			Name:      "api",
-			Labels:    map[string]string{"app": "api"},
-			PodIPs:    []netip.Addr{netip.MustParseAddr("10.0.0.2")},
-			CgroupIDs: []uint64{42},
-			Local:     true,
-		}},
+	input := ResolutionSnapshot{
+		Owners: map[uint64]WorkloadIdentity{42: testOwner(42)},
+		ResolutionInput: policy.ResolutionInput{
+			NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+			Pods: []policy.ResolvedPod{{
+				Namespace: "default",
+				Name:      "api",
+				Labels:    map[string]string{"app": "api"},
+				PodIPs:    []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+				CgroupIDs: []uint64{42},
+				Local:     true,
+			}},
+		},
 	}
 
 	result, err := ReconcileNativePolicySnapshot(context.Background(), engine, policies, input)
@@ -60,15 +65,18 @@ func TestReconcileNativePolicySnapshotCompilesAndAppliesCompleteSet(t *testing.T
 
 func TestReconcileNativePolicySnapshotDoesNotApplyIncompleteResolution(t *testing.T) {
 	engine := &recordingNativeEngine{}
-	input := policy.ResolutionInput{
-		NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
-		Pods: []policy.ResolvedPod{{
-			Namespace: "default",
-			Name:      "api",
-			Labels:    map[string]string{"app": "api"},
-			CgroupIDs: []uint64{42},
-			Local:     true,
-		}},
+	input := ResolutionSnapshot{
+		Owners: map[uint64]WorkloadIdentity{42: testOwner(42)},
+		ResolutionInput: policy.ResolutionInput{
+			NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			Pods: []policy.ResolvedPod{{
+				Namespace: "default",
+				Name:      "api",
+				Labels:    map[string]string{"app": "api"},
+				CgroupIDs: []uint64{42},
+				Local:     true,
+			}},
+		},
 	}
 
 	_, err := ReconcileNativePolicySnapshot(context.Background(), engine, []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}, input)
@@ -83,16 +91,19 @@ func TestReconcileNativePolicySnapshotDoesNotApplyIncompleteResolution(t *testin
 func TestReconcileNativePolicySnapshotReturnsCandidateWhenApplyFails(t *testing.T) {
 	applyErr := errors.New("injected engine failure")
 	engine := &recordingNativeEngine{err: applyErr}
-	input := policy.ResolutionInput{
-		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
-		Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
-		Pods: []policy.ResolvedPod{{
-			Namespace: "default",
-			Name:      "api",
-			Labels:    map[string]string{"app": "api"},
-			CgroupIDs: []uint64{42},
-			Local:     true,
-		}},
+	input := ResolutionSnapshot{
+		Owners: map[uint64]WorkloadIdentity{42: testOwner(42)},
+		ResolutionInput: policy.ResolutionInput{
+			NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+			Pods: []policy.ResolvedPod{{
+				Namespace: "default",
+				Name:      "api",
+				Labels:    map[string]string{"app": "api"},
+				CgroupIDs: []uint64{42},
+				Local:     true,
+			}},
+		},
 	}
 
 	result, err := ReconcileNativePolicySnapshot(context.Background(), engine, []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}, input)
@@ -106,17 +117,17 @@ func TestReconcileNativePolicySnapshotReturnsCandidateWhenApplyFails(t *testing.
 
 func TestReconcileNativePolicySnapshotRejectsMissingInputs(t *testing.T) {
 	//nolint:staticcheck // Intentionally exercise defensive handling of a nil context.
-	if _, err := ReconcileNativePolicySnapshot(nil, &recordingNativeEngine{}, nil, policy.ResolutionInput{}); err == nil {
+	if _, err := ReconcileNativePolicySnapshot(nil, &recordingNativeEngine{}, nil, ResolutionSnapshot{}); err == nil {
 		t.Fatal("ReconcileNativePolicySnapshot accepted a nil context")
 	}
-	if _, err := ReconcileNativePolicySnapshot(context.Background(), nil, nil, policy.ResolutionInput{}); err == nil {
+	if _, err := ReconcileNativePolicySnapshot(context.Background(), nil, nil, ResolutionSnapshot{}); err == nil {
 		t.Fatal("ReconcileNativePolicySnapshot accepted a nil engine")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	engine := &recordingNativeEngine{}
-	if _, err := ReconcileNativePolicySnapshot(ctx, engine, nil, policy.ResolutionInput{}); !errors.Is(err, context.Canceled) {
+	if _, err := ReconcileNativePolicySnapshot(ctx, engine, nil, ResolutionSnapshot{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled reconciliation error = %v, want context.Canceled", err)
 	}
 	if engine.applyCalls != 0 {
@@ -141,14 +152,18 @@ func nativeDefaultDenyPolicy() policy.NativeNetworkPolicy {
 }
 
 func TestReconcileNativePolicySnapshotPartialResolutionBySelection(t *testing.T) {
-	input := policy.ResolutionInput{
-		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
-		Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
-		Pods: []policy.ResolvedPod{
-			{Name: "api", Local: true, Labels: map[string]string{"app": "api"}, CgroupIDs: []uint64{42}},
-			{Name: "worker", Local: true, CgroupIDs: []uint64{30}, CgroupResolutionFailure: policy.CgroupResolutionFailureNotFound},
+	input := ResolutionSnapshot{
+		Owners: map[uint64]WorkloadIdentity{42: testOwner(42)},
+		ResolutionInput: policy.ResolutionInput{
+			NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+			Pods: []policy.ResolvedPod{
+				{Name: "api", Local: true, Labels: map[string]string{"app": "api"}, CgroupIDs: []uint64{42}},
+				{Name: "worker", Local: true, CgroupIDs: []uint64{30}, CgroupResolutionFailure: policy.CgroupResolutionFailureNotFound},
+			},
 		},
 	}
+	input.Owners[30] = testOwner(30)
 	engine := &recordingNativeEngine{}
 	policies := []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}
 	if _, err := ReconcileNativePolicySnapshot(t.Context(), engine, policies, input); err != nil {
@@ -162,5 +177,81 @@ func TestReconcileNativePolicySnapshotPartialResolutionBySelection(t *testing.T)
 	var resolution policy.ResolutionError
 	if !errors.As(err, &resolution) || engine.applyCalls != 1 {
 		t.Fatalf("selected partial worker: err = %v, total applies = %d", err, engine.applyCalls)
+	}
+}
+
+func TestNativeCandidateMatchesCompiledSlotAndResolvedOwners(t *testing.T) {
+	policies := []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}
+	input := ResolutionSnapshot{
+		ResolutionInput: policy.ResolutionInput{
+			NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+			Pods: []policy.ResolvedPod{
+				{Name: "api", Local: true, Labels: map[string]string{"app": "api"}, CgroupIDs: []uint64{42, 12, 42}, PodIPs: []netip.Addr{netip.MustParseAddr("10.1.1.1")}},
+				{Name: "worker", Local: true, CgroupIDs: []uint64{30}},
+				{Name: "remote", CgroupIDs: []uint64{91}},
+				{Name: "host", Local: true, HostNetwork: true, CgroupIDs: []uint64{92}},
+			},
+		},
+		Owners: map[uint64]WorkloadIdentity{12: testOwner(12), 30: testOwner(30), 42: testOwner(42)},
+	}
+	// Compare the slot to the pre-candidate pipeline, which classified
+	// every distinct local ordinary ID after compilation.
+	baseline, err := policy.CompileNativePolicies(policies, input.ResolutionInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline.PolicySet.ClassifiedCgroups = []uint64{12, 30, 42}
+	want, err := encodePolicySet(0, baseline.PolicySet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := &recordingNativeEngine{}
+	if _, err := ReconcileNativePolicySnapshot(t.Context(), engine, policies, input); err != nil {
+		t.Fatal(err)
+	}
+	got, err := encodePolicySet(0, engine.applied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalEncodedPolicySets(got, want) || len(engine.owners) != 3 {
+		t.Fatalf("slot = %+v, want %+v, owners = %+v", got, want, engine.owners)
+	}
+	for _, id := range baseline.PolicySet.ClassifiedCgroups {
+		if engine.owners[id] != testOwner(id) {
+			t.Fatalf("owner for %d = %+v", id, engine.owners[id])
+		}
+	}
+}
+
+func TestNativeCandidateValidatesUnselectedOwnersBeforeApply(t *testing.T) {
+	for name, change := range map[string]func(*WorkloadIdentity){
+		"wrong id":             func(o *WorkloadIdentity) { o.CgroupID++ },
+		"missing device":       func(o *WorkloadIdentity) { o.Device = 0 },
+		"missing runtime UID":  func(o *WorkloadIdentity) { o.PodUID = "" },
+		"short container ID":   func(o *WorkloadIdentity) { o.ContainerID = "a" },
+		"invalid container ID": func(o *WorkloadIdentity) { o.ContainerID = "z" + o.ContainerID[1:] },
+		"empty path":           func(o *WorkloadIdentity) { o.Path = "" },
+		"absolute path":        func(o *WorkloadIdentity) { o.Path = "/scope" },
+		"escaping path":        func(o *WorkloadIdentity) { o.Path = "../scope" },
+		"noncanonical path":    func(o *WorkloadIdentity) { o.Path = "a/../scope" },
+		"oversize path":        func(o *WorkloadIdentity) { o.Path = strings.Repeat("a", 512) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			owner := testOwner(42)
+			change(&owner)
+			input := ResolutionSnapshot{
+				ResolutionInput: policy.ResolutionInput{
+					NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.1")},
+					Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+					Pods:       []policy.ResolvedPod{{Name: "worker", Local: true, CgroupIDs: []uint64{42}}},
+				},
+				Owners: map[uint64]WorkloadIdentity{42: owner},
+			}
+			engine := &recordingNativeEngine{}
+			if _, err := ReconcileNativePolicySnapshot(t.Context(), engine, nil, input); err == nil || engine.applyCalls != 0 {
+				t.Fatalf("invalid owner: err=%v calls=%d", err, engine.applyCalls)
+			}
+		})
 	}
 }

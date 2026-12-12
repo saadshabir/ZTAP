@@ -65,9 +65,6 @@ func TestLinuxEnginePortRangesSurviveReopen(t *testing.T) {
 	id := mustCgroupID(t, cgroup)
 	options := LinuxEngineOptions{
 		BPFFSRoot: createEngineTestBPFFSRoot(t),
-		ResolveCgroupPath: func(context.Context, uint64) (string, error) {
-			return cgroup, nil
-		},
 	}
 	openEngine := func() *LinuxEngine {
 		t.Helper()
@@ -118,7 +115,7 @@ func TestLinuxEnginePortRangesSurviveReopen(t *testing.T) {
 		t.Fatalf("compile port range: %v, rejected: %+v", err, result.Rejected)
 	}
 	engine := openEngine()
-	if err := engine.Apply(t.Context(), result.PolicySet); err != nil {
+	if err := engine.Apply(t.Context(), Candidate{Policy: result.PolicySet, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	for _, listener := range listeners {
@@ -134,7 +131,7 @@ func TestLinuxEnginePortRangesSurviveReopen(t *testing.T) {
 
 	engine = openEngine()
 	epoch := engine.active.PolicyEpoch
-	if err := engine.Apply(t.Context(), result.PolicySet); err != nil {
+	if err := engine.Apply(t.Context(), Candidate{Policy: result.PolicySet, Owners: cgroupOwners(t, cgroup)}); err != nil {
 		t.Fatal(err)
 	}
 	if engine.active.PolicyEpoch != epoch {
@@ -199,12 +196,7 @@ func TestRestartEngineOwnerHelper(t *testing.T) {
 	target := os.Getenv("ZTAP_RESTART_CHECKPOINT")
 	armed := os.Getenv("ZTAP_RESTART_UPGRADE") == "1"
 	retiring := false
-	options := LinuxEngineOptions{BPFFSRoot: root, AgentEpoch: 100, ResolveCgroupPath: func(_ context.Context, cgroupID uint64) (string, error) {
-		if cgroupID == id {
-			return cgroup, nil
-		}
-		return os.Getenv("ZTAP_RESTART_EXTRA_CGROUP"), nil
-	}, ObserveCheckpoint: func(name string) {
+	options := LinuxEngineOptions{BPFFSRoot: root, AgentEpoch: 100, ObserveCheckpoint: func(name string) {
 		if !armed {
 			return
 		}
@@ -239,11 +231,15 @@ func TestRestartEngineOwnerHelper(t *testing.T) {
 	}()
 	set := restartProofPolicy(id, uint16(ingress), uint16(egress))
 	extra := os.Getenv("ZTAP_RESTART_EXTRA_CGROUP")
+	owners := cgroupOwners(t, cgroup)
+	if extra != "" {
+		owners = cgroupOwners(t, cgroup, extra)
+	}
 	removing := strings.HasPrefix(target, "obsolete-")
 	if removing {
 		set.Subjects = append(set.Subjects, policy.Subject{CgroupID: mustCgroupID(t, extra), Isolated: policy.DirectionIngress | policy.DirectionEgress})
 	}
-	if err := engine.Apply(ctx, set); err != nil {
+	if err := engine.Apply(ctx, Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ready.Write([]byte{'1'}); err != nil {
@@ -261,7 +257,7 @@ func TestRestartEngineOwnerHelper(t *testing.T) {
 		} else {
 			set.Subjects = append(set.Subjects, policy.Subject{CgroupID: mustCgroupID(t, extra), Isolated: policy.DirectionIngress | policy.DirectionEgress})
 		}
-		if err := engine.Apply(ctx, set); err != nil {
+		if err := engine.Apply(ctx, Candidate{Policy: set, Owners: owners}); err != nil {
 			t.Fatal(err)
 		}
 		t.Fatalf("candidate passed requested checkpoint %s", target)
@@ -435,12 +431,7 @@ func TestLinuxPinnedEnforcementSurvivesOwnerLoss(t *testing.T) {
 				_ = owner.Wait()
 				ownerWaited = true
 			}
-			replacement, err := NewLinuxEngine(context.Background(), LinuxEngineOptions{BPFFSRoot: root, AgentEpoch: 101, ResolveCgroupPath: func(_ context.Context, subjectID uint64) (string, error) {
-				if subjectID == id {
-					return cgroup, nil
-				}
-				return extra, nil
-			}})
+			replacement, err := NewLinuxEngine(context.Background(), LinuxEngineOptions{BPFFSRoot: root, AgentEpoch: 101})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -448,7 +439,7 @@ func TestLinuxPinnedEnforcementSurvivesOwnerLoss(t *testing.T) {
 			if replacement.active.PolicyEpoch != expectedEpoch || !engineHasConnectionEpoch(replacement, expectedEpoch) {
 				t.Fatal("recovery lost the committed epoch or established replies")
 			}
-			if err := replacement.Apply(context.Background(), set); err != nil {
+			if err := replacement.Apply(context.Background(), Candidate{Policy: set, Owners: cgroupOwners(t, cgroup, extra)}); err != nil {
 				t.Fatal(err)
 			}
 			if replacement.active.PolicyEpoch != expectedEpoch {

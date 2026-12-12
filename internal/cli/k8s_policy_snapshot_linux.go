@@ -3,11 +3,9 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/netip"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -20,16 +18,16 @@ import (
 
 // Informer objects are immutable. Read this cache view directly and copy only
 // compiler facts into ResolutionInput; never clone full Kubernetes objects.
-func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *corev1.Node, namespaces []*corev1.Namespace, pods []*corev1.Pod) (policy.ResolutionInput, error) {
+func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *corev1.Node, namespaces []*corev1.Namespace, pods []*corev1.Pod) (enforcer.ResolutionSnapshot, error) {
 	nodeName = strings.TrimSpace(nodeName)
 	if nodeName == "" {
-		return policy.ResolutionInput{}, errors.New("node name is required to resolve the local policy snapshot")
+		return enforcer.ResolutionSnapshot{}, errors.New("node name is required to resolve the local policy snapshot")
 	}
 	if node == nil {
-		return policy.ResolutionInput{}, fmt.Errorf("local node %q is missing from the policy snapshot", nodeName)
+		return enforcer.ResolutionSnapshot{}, fmt.Errorf("local node %q is missing from the policy snapshot", nodeName)
 	}
 	if node.Name != nodeName {
-		return policy.ResolutionInput{}, fmt.Errorf("local node snapshot is %q, want %q", node.Name, nodeName)
+		return enforcer.ResolutionSnapshot{}, fmt.Errorf("local node snapshot is %q, want %q", node.Name, nodeName)
 	}
 
 	input := policy.ResolutionInput{
@@ -48,7 +46,7 @@ func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *core
 		return input.Namespaces[i].Name < input.Namespaces[j].Name
 	})
 
-	cgroupPaths := make(map[uint64]string)
+	owners := make(map[uint64]enforcer.WorkloadIdentity)
 	activeContainers := make(map[cgroupCacheKey]struct{})
 	unresolvedRunning := 0
 	observedAt := time.Now()
@@ -72,23 +70,23 @@ func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *core
 			HostNetwork: pod.Spec.HostNetwork,
 		}
 		if local && !pod.Spec.HostNetwork {
-			podCgroups, failure := r.resolvePodCgroupsCached(pod, observedAt, activeContainers)
+			podCgroups, failure, err := r.resolvePodCgroupsCached(pod, observedAt, activeContainers)
+			if err != nil {
+				return enforcer.ResolutionSnapshot{}, err
+			}
 			resolved.CgroupResolutionFailure = failure
 			if running := runningContainerWithIDCount(pod); running > len(podCgroups) {
 				unresolvedRunning += running - len(podCgroups)
 			}
-			seen := make(map[uint64]struct{})
-			for _, cgroup := range podCgroups {
-				if _, ok := seen[cgroup.ID]; ok {
-					continue
+			for _, owner := range podCgroups {
+				if previous, claimed := owners[owner.CgroupID]; claimed {
+					if previous != owner {
+						return enforcer.ResolutionSnapshot{}, fmt.Errorf("cgroup ID %d resolved to conflicting workload identities", owner.CgroupID)
+					}
+					return enforcer.ResolutionSnapshot{}, fmt.Errorf("multiple Pods claim cgroup ID %d", owner.CgroupID)
 				}
-				seen[cgroup.ID] = struct{}{}
-				resolved.CgroupIDs = append(resolved.CgroupIDs, cgroup.ID)
-				path := filepath.Clean(cgroup.Path)
-				if _, claimed := cgroupPaths[cgroup.ID]; claimed {
-					return policy.ResolutionInput{}, fmt.Errorf("multiple Pods claim cgroup ID %d", cgroup.ID)
-				}
-				cgroupPaths[cgroup.ID] = path
+				owners[owner.CgroupID] = owner
+				resolved.CgroupIDs = append(resolved.CgroupIDs, owner.CgroupID)
 			}
 			sort.Slice(resolved.CgroupIDs, func(i, j int) bool {
 				return resolved.CgroupIDs[i] < resolved.CgroupIDs[j]
@@ -105,12 +103,14 @@ func (r *k8sSubjectResolver) buildResolutionSnapshot(nodeName string, node *core
 
 	// Drop cache entries for containers no longer present in this immutable
 	// snapshot. Entries that remain are still identity-checked on every use.
-	if err := r.publishWorkloadSnapshot(cgroupPaths, activeContainers); err != nil {
-		return policy.ResolutionInput{}, err
+	for key := range r.runningObservedAt {
+		if _, active := activeContainers[key]; !active {
+			delete(r.runningObservedAt, key)
+			delete(r.cgroupCache, key)
+		}
 	}
-	r.pruneRunningObservations(activeContainers)
-	r.setUnresolvedRunning(unresolvedRunning)
-	return input, nil
+	r.unresolvedRunningContainers = unresolvedRunning
+	return enforcer.ResolutionSnapshot{ResolutionInput: input, Owners: owners}, nil
 }
 
 func podNamedPorts(pod *corev1.Pod) map[policy.NamedPort]uint16 {
@@ -153,104 +153,17 @@ func podNamedPorts(pod *corev1.Pod) map[policy.NamedPort]uint16 {
 // observed as a running container. The native agent uses these timestamps to
 // report the watcher gap separately from reconciliation duration.
 func (r *k8sSubjectResolver) classificationObservations() (map[uint64]time.Time, int) {
-	r.mu.RLock()
 	observed := make(map[uint64]time.Time, len(r.cgroupCache))
 	for key, cached := range r.cgroupCache {
 		timestamp, ok := r.runningObservedAt[key]
 		if !ok || timestamp.IsZero() {
 			continue
 		}
-		if previous, exists := observed[cached.value.ID]; !exists || timestamp.Before(previous) {
-			observed[cached.value.ID] = timestamp
+		if previous, exists := observed[cached.identity.inode]; !exists || timestamp.Before(previous) {
+			observed[cached.identity.inode] = timestamp
 		}
 	}
-	unresolved := r.unresolvedRunningContainers
-	r.mu.RUnlock()
-	return observed, unresolved
-}
-
-// ResolveCgroupPath implements enforcer.CgroupPathResolver for cgroups seen
-// during the latest full snapshot or subject resolution.
-func (r *k8sSubjectResolver) ResolveCgroupPath(ctx context.Context, cgroupID uint64) (string, error) {
-	if ctx == nil {
-		return "", errors.New("cgroup path context is nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	r.mu.RLock()
-	path, ok := r.cgroupPath[cgroupID]
-	r.mu.RUnlock()
-	if !ok {
-		return "", fmt.Errorf("cgroup path for ID %d has not been resolved", cgroupID)
-	}
-	return path, nil
-}
-
-// ResolveWorkloadIdentity uses only the latest fully resolved snapshot. A
-// pending/missing container status cannot satisfy a committed identity merely
-// because the informer itself reports synchronized.
-func (r *k8sSubjectResolver) ResolveWorkloadIdentity(ctx context.Context, id uint64) (enforcer.WorkloadIdentity, error) {
-	if ctx == nil {
-		return enforcer.WorkloadIdentity{}, errors.New("workload identity context is nil")
-	}
-	if err := ctx.Err(); err != nil {
-		return enforcer.WorkloadIdentity{}, err
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if identity, ok := r.workloadIdentities[id]; ok {
-		return identity, nil
-	}
-	return enforcer.WorkloadIdentity{}, fmt.Errorf("no complete running identity for cgroup %d in candidate snapshot", id)
-}
-
-func (r *k8sSubjectResolver) ValidateWorkloadIdentity(ctx context.Context, committed enforcer.WorkloadIdentity) error {
-	current, err := r.ResolveWorkloadIdentity(ctx, committed.CgroupID)
-	if err != nil {
-		return err
-	}
-	if current != committed {
-		return errors.New("candidate workload identity differs from committed ownership")
-	}
-	return nil
-}
-
-type resolvedPodCgroup struct {
-	ID   uint64
-	Path string
-}
-
-// Publish paths and complete identities together, only after conflict checks.
-// Cache entries absent from the candidate cannot authorize recovered ownership.
-func (r *k8sSubjectResolver) publishWorkloadSnapshot(paths map[uint64]string, active map[cgroupCacheKey]struct{}) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	identities := make(map[uint64]enforcer.WorkloadIdentity, len(paths))
-	for key := range active {
-		cached, ok := r.cgroupCache[key]
-		if !ok || paths[cached.value.ID] != cached.value.Path {
-			continue
-		}
-		relative, err := filepath.Rel(r.cgroupRoot, cached.value.Path)
-		if err != nil {
-			return err
-		}
-		identity := enforcer.WorkloadIdentity{CgroupID: cached.value.ID, Device: cached.identity.device,
-			PodUID: key.runtimeUID, ContainerID: key.containerID, Path: relative}
-		if previous, exists := identities[identity.CgroupID]; exists && previous != identity {
-			return fmt.Errorf("cgroup ID %d resolved to conflicting workload identities", identity.CgroupID)
-		}
-		identities[identity.CgroupID] = identity
-	}
-	for key, cached := range r.cgroupCache {
-		if _, ok := active[key]; !ok || paths[cached.value.ID] != cached.value.Path {
-			delete(r.cgroupCache, key)
-		}
-	}
-	r.cgroupPath = paths
-	r.workloadIdentities = identities
-	return nil
+	return observed, r.unresolvedRunningContainers
 }
 
 func nodeStatusIPs(node *corev1.Node) []netip.Addr {

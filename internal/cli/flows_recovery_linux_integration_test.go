@@ -34,13 +34,13 @@ func TestFlowReaderDetectsRecoveredAgentEpochOnSamePinnedMap(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	options := enforcer.LinuxEngineOptions{BPFFSRoot: root, AgentEpoch: 101, ResolveCgroupPath: func(_ context.Context, id uint64) (string, error) { return "", fmt.Errorf("unexpected subject %d", id) }}
+	options := enforcer.LinuxEngineOptions{BPFFSRoot: root, AgentEpoch: 101}
 	first, err := enforcer.NewLinuxEngine(t.Context(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = first.Close() }()
-	set := policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}
+	set := enforcer.Candidate{Policy: policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}}
 	if err := first.Apply(t.Context(), set); err != nil {
 		t.Fatal(err)
 	}

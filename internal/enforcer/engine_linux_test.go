@@ -18,7 +18,7 @@ func nilContextForTest() context.Context { return nil }
 
 func TestLinuxEngineStoreRejectsNilPopulateContext(t *testing.T) {
 	store := &linuxEngineStore{}
-	if err := store.PopulateSlot(nilContextForTest(), 0, encodedPolicySet{}); err == nil || !strings.Contains(err.Error(), "context is nil") {
+	if err := store.PopulateSlot(nilContextForTest(), 0, encodedPolicySet{}, nil); err == nil || !strings.Contains(err.Error(), "context is nil") {
 		t.Fatalf("nil populate context error = %v, want context validation", err)
 	}
 }
@@ -37,7 +37,7 @@ func TestLockEngineMutexHonorsCancellation(t *testing.T) {
 func TestLinuxSubjectLinkerRejectsNilAndCancelledContext(t *testing.T) {
 	linker := &linuxSubjectLinker{}
 	if err := func() error {
-		_, err := linker.Attach(nilContextForTest(), 1)
+		_, err := linker.Attach(nilContextForTest(), testOwner(1))
 		return err
 	}(); err == nil || !strings.Contains(err.Error(), "context is nil") {
 		t.Fatalf("nil attach context error = %v, want context validation", err)
@@ -45,7 +45,7 @@ func TestLinuxSubjectLinkerRejectsNilAndCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := func() error {
-		_, err := linker.Attach(ctx, 1)
+		_, err := linker.Attach(ctx, testOwner(1))
 		return err
 	}(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled attach context error = %v, want context.Canceled", err)
@@ -124,6 +124,35 @@ func TestOpenValidatedCgroupReturnsDescriptorForValidatedDirectory(t *testing.T)
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || uint64(stat.Ino) != expectedID {
 		t.Fatalf("retained cgroup descriptor inode = %v, want %d", info.Sys(), expectedID)
+	}
+}
+
+func TestOpenOwnerChecksDeviceAndCanonicalPath(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "scope")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(target, &st); err != nil {
+		t.Fatal(err)
+	}
+	store := &linuxEngineStore{cgroupRoot: root}
+	owner := WorkloadIdentity{CgroupID: st.Ino, Device: uint64(st.Dev), Path: "scope"}
+	if live, err := store.ownerLive(owner); err != nil || !live {
+		t.Fatalf("matching owner: live=%t, err=%v", live, err)
+	}
+	wrong := owner
+	wrong.Device++
+	if live, err := store.ownerLive(wrong); err == nil || live {
+		t.Fatalf("device change: live=%t, err=%v", live, err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	owner.Path = "alias"
+	if live, err := store.ownerLive(owner); err == nil || live {
+		t.Fatalf("redirected path: live=%t, err=%v", live, err)
 	}
 }
 
@@ -426,16 +455,11 @@ func TestGuardCandidateRequiresClassificationOnlyWithGuardOwners(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			set.ClassifiedCgroups = tc.classified
-			candidate, err := encodePolicySet(0, set)
-			if err != nil {
-				t.Fatal(err)
-			}
-			store := &linuxEngineStore{}
-			if err := store.validateGuardCandidate(candidate); err != nil {
+			candidate := testCandidateForSet(set)
+			if err := candidate.validateOwners(false); err != nil {
 				t.Fatalf("unguarded fixture: %v", err)
 			}
-			store.guardOwners = map[uint64]durableGuardOwner{1: {}}
-			if err := store.validateGuardCandidate(candidate); (err != nil) != tc.wantGuardError {
+			if err := candidate.validateOwners(true); (err != nil) != tc.wantGuardError {
 				t.Fatalf("guard validation = %v, want error %t", err, tc.wantGuardError)
 			}
 		})

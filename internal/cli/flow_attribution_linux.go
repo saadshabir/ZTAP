@@ -21,7 +21,7 @@ type flowAttributingEngine struct {
 	subjects map[uint64]telemetry.PodIdentity
 }
 
-func (e flowAttributingEngine) Apply(ctx context.Context, desired policy.PolicySet) error {
+func (e flowAttributingEngine) Apply(ctx context.Context, desired enforcer.Candidate) error {
 	return e.ApplyWithPolicyEpoch(ctx, desired, func(epoch uint64, flip func() error) error {
 		return e.history.publish(epoch, flip, e.subjects)
 	})

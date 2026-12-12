@@ -55,10 +55,7 @@ func InstallBootGuard(ctx context.Context, cgroupRoot, bpffsRoot string, parents
 	engine, err := newPersistentLinuxEngineWithSpec(ctx, LinuxEngineOptions{
 		CgroupRoot: cgroupRoot,
 		BPFFSRoot:  bpffsRoot,
-		ResolveCgroupPath: func(context.Context, uint64) (string, error) {
-			return "", errors.New("boot guard does not resolve workload identities")
-		},
-		Guard: &WorkloadGuardOptions{Parents: parents, HostNetnsCookie: hostNetnsCookie},
+		Guard:      &WorkloadGuardOptions{Parents: parents, HostNetnsCookie: hostNetnsCookie},
 	}, nil, true)
 	if err != nil {
 		return err
@@ -393,22 +390,6 @@ func (s *linuxEngineStore) installParentGuard(file *os.File, id uint64, relative
 		return err
 	}
 	s.guardOwners[id] = owner
-	return nil
-}
-
-func (s *linuxEngineStore) validateGuardCandidate(set encodedPolicySet) error {
-	if len(s.guardOwners) == 0 {
-		return nil
-	}
-	classified := make(map[uint64]bool, len(set.Classified))
-	for _, key := range set.Classified {
-		classified[key.CgroupID] = true
-	}
-	for _, subject := range set.Subjects {
-		if !classified[subject.Key.CgroupID] {
-			return errors.New("guarded policy subject lacks explicit classification")
-		}
-	}
 	return nil
 }
 

@@ -60,8 +60,9 @@ func TestLinuxEngineRejectsIncompatibleCgroupProgram(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = foreignLink.Close() })
 
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
-	err = engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, 80))
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
+	err = engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, 80), Owners: owners})
 	if errors.Is(err, ebpf.ErrNotSupported) {
 		t.Skipf("kernel cannot query cgroup programs: %v", err)
 	}
@@ -75,7 +76,8 @@ func TestLinuxEnginePublishesLifecycleStatus(t *testing.T) {
 
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	zero := uint32(0)
 	var status bpfAgentStatus
 	if err := engine.store.maps[engineAgentStatusPinName].Lookup(&zero, &status); err != nil {
@@ -85,7 +87,7 @@ func TestLinuxEnginePublishesLifecycleStatus(t *testing.T) {
 		t.Fatalf("starting agent status = %+v", status)
 	}
 
-	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, 80)); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, 80), Owners: owners}); err != nil {
 		t.Fatalf("apply policy: %v", err)
 	}
 	var enforcing bpfAgentStatus
@@ -103,7 +105,7 @@ func TestLinuxEnginePublishesLifecycleStatus(t *testing.T) {
 func TestLinuxEnginePublishesStoppingLifecycleStatus(t *testing.T) {
 	requireLinuxEBPFRoot(t)
 
-	engine := newLinuxEngineForTest(t, nil)
+	engine := newLinuxEngineForTest(t)
 	status, err := ebpf.LoadPinnedMap(engine.store.agentStatusPin, nil)
 	if err != nil {
 		t.Fatalf("open pinned agent status map: %v", err)
@@ -129,7 +131,7 @@ func TestLinuxEnginePublishesStoppingLifecycleStatus(t *testing.T) {
 func TestLinuxEngineMetricsSnapshotReadsStableCounters(t *testing.T) {
 	requireLinuxEBPFRoot(t)
 
-	engine := newLinuxEngineForTest(t, nil)
+	engine := newLinuxEngineForTest(t)
 	snapshot, err := engine.MetricsSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("initial engine metrics snapshot: %v", err)
@@ -170,9 +172,10 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 	allowedPort := uint16(allowedListener.LocalAddr().(*net.UDPAddr).Port)
 	deniedPort := uint16(deniedListener.LocalAddr().(*net.UDPAddr).Port)
 
-	engine := newLinuxEngineForTest(t, map[uint64]string{selectedID: selected})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, selected)
 	initial := engineTestPolicySet(t, selectedID, allowedPort)
-	if err := engine.Apply(context.Background(), initial); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: initial, Owners: owners}); err != nil {
 		t.Fatalf("apply initial policy: %v", err)
 	}
 	stableMaps := snapshotEngineMaps(t, engine)
@@ -216,7 +219,7 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 	// A quarantined direction blocks an ordinary matching rule.
 	quarantined := engineTestPolicySet(t, selectedID, allowedPort)
 	quarantined.Subjects[0].Quarantined = policy.DirectionEgress
-	if err := engine.Apply(context.Background(), quarantined); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: quarantined, Owners: owners}); err != nil {
 		t.Fatalf("apply quarantine candidate: %v", err)
 	}
 	assertEngineMapsStable(t, engine, stableMaps)
@@ -232,7 +235,7 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 	nodeBypass := compileEngineTestPolicySet(t, []uint64{selectedID}, []string{"Egress"}, []uint16{allowedPort}, nil,
 		[]netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil)
 	nodeBypass.Subjects[0].Quarantined = policy.DirectionEgress
-	if err := engine.Apply(context.Background(), nodeBypass); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: nodeBypass, Owners: owners}); err != nil {
 		t.Fatalf("apply Node bypass candidate: %v", err)
 	}
 	assertEngineMapsStable(t, engine, stableMaps)
@@ -244,7 +247,7 @@ func TestLinuxEngineDirectionAndBypassSemantics(t *testing.T) {
 	selfBypass := compileEngineTestPolicySet(t, []uint64{selectedID}, []string{"Egress"}, []uint16{allowedPort}, nil, nil,
 		[]netip.Addr{netip.MustParseAddr("127.0.0.1")})
 	selfBypass.Subjects[0].Quarantined = policy.DirectionEgress
-	if err := engine.Apply(context.Background(), selfBypass); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: selfBypass, Owners: owners}); err != nil {
 		t.Fatalf("apply self-bypass candidate: %v", err)
 	}
 	assertEngineMapsStable(t, engine, stableMaps)
@@ -268,8 +271,9 @@ func TestLinuxEnginePolicyDeletionRemovesSelectedContribution(t *testing.T) {
 	deletedListener := listenEngineTestUDP(t)
 	allowedPort := uint16(allowedListener.LocalAddr().(*net.UDPAddr).Port)
 	deletedPort := uint16(deletedListener.LocalAddr().(*net.UDPAddr).Port)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
-	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, allowedPort)); err != nil {
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, allowedPort), Owners: owners}); err != nil {
 		t.Fatalf("apply selected policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -286,7 +290,7 @@ func TestLinuxEnginePolicyDeletionRemovesSelectedContribution(t *testing.T) {
 	// An empty policy set is the engine-level representation of deleting the
 	// last policy selecting this cgroup. It must clear both the active slot's
 	// contents and the process-owned cgroup attachment before the next epoch.
-	if err := engine.Apply(context.Background(), policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}, Owners: owners}); err != nil {
 		t.Fatalf("apply policy deletion: %v", err)
 	}
 	if len(engine.links) != 0 {
@@ -335,10 +339,11 @@ func TestLinuxEnginePolicyDeletionPreservesRemainingContribution(t *testing.T) {
 	deletedListener := listenEngineTestUDP(t)
 	retainedPort := uint16(retainedListener.LocalAddr().(*net.UDPAddr).Port)
 	deletedPort := uint16(deletedListener.LocalAddr().(*net.UDPAddr).Port)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	combined := compileEngineTestPolicySet(t, []uint64{cgroupID}, []string{"Egress"},
 		[]uint16{retainedPort, deletedPort}, nil, nil, nil)
-	if err := engine.Apply(context.Background(), combined); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: combined, Owners: owners}); err != nil {
 		t.Fatalf("apply combined policy contributions: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -359,7 +364,7 @@ func TestLinuxEnginePolicyDeletionPreservesRemainingContribution(t *testing.T) {
 
 	remaining := compileEngineTestPolicySet(t, []uint64{cgroupID}, []string{"Egress"},
 		[]uint16{retainedPort}, nil, nil, nil)
-	if err := engine.Apply(context.Background(), remaining); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: remaining, Owners: owners}); err != nil {
 		t.Fatalf("apply policy after deleting one contribution: %v", err)
 	}
 	if len(engine.links) != 1 {
@@ -388,9 +393,10 @@ func TestLinuxEngineIngressDirectionSpecificDeny(t *testing.T) {
 	cgroupID := mustCgroupID(t, cgroup)
 	allowedPort := uint16(reserveUDPPort(t))
 	deniedPort := uint16(reserveUDPPort(t))
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	set := engineIngressPolicySet(t, cgroupID, allowedPort)
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("apply ingress policy: %v", err)
 	}
 	if got := set.Subjects[0].Isolated; got != policy.DirectionIngress {
@@ -454,8 +460,9 @@ func TestLinuxEngineNamedDestinationPort(t *testing.T) {
 			{Name: "server", PodIPs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, Labels: map[string]string{"app": "server"}, NamedPorts: declaredPorts},
 		},
 	}
-	engine := newLinuxEngineForTest(t, map[uint64]string{id: cgroup})
-	result, err := ReconcileNativePolicySnapshot(t.Context(), engine, policies, input)
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
+	result, err := ReconcileNativePolicySnapshot(t.Context(), engine, policies, ResolutionSnapshot{ResolutionInput: input, Owners: owners})
 	if err != nil || len(result.Rejected) != 0 {
 		t.Fatalf("apply named ports: %v, rejected: %+v", err, result.Rejected)
 	}
@@ -479,8 +486,9 @@ func TestLinuxEngineRejectsIPv6ForIsolatedSubject(t *testing.T) {
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
 	port := reserveUDPPort(t)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
-	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, uint16(port))); err != nil {
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, uint16(port)), Owners: owners}); err != nil {
 		t.Fatalf("apply IPv4-only policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -504,10 +512,11 @@ func TestLinuxEngineRejectsUnsupportedProtocolBeforeNodeAndSelfBypass(t *testing
 
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	set := compileEngineTestPolicySet(t, []uint64{cgroupID}, []string{"Egress"}, nil, nil,
 		[]netip.Addr{netip.MustParseAddr("127.0.0.1")}, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("apply unsupported-protocol policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -527,10 +536,11 @@ func TestLinuxEngineRejectsUnsupportedProtocolOnIngress(t *testing.T) {
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
 	port := uint16(reserveUDPPort(t))
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	set := compileEngineTestPolicySet(t, []uint64{cgroupID}, []string{"Ingress"}, nil, nil,
 		[]netip.Addr{netip.MustParseAddr("127.0.0.1")}, []netip.Addr{netip.MustParseAddr("127.0.0.1")})
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("apply ingress unsupported-protocol policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -554,8 +564,9 @@ func TestLinuxEngineRejectsIPv4FragmentsForIsolatedSubject(t *testing.T) {
 
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
-	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, 80)); err != nil {
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, 80), Owners: owners}); err != nil {
 		t.Fatalf("apply IPv4-only policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -596,8 +607,9 @@ func TestLinuxEngineRejectsMalformedIPv4ForIsolatedSubject(t *testing.T) {
 
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
-	if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, 80)); err != nil {
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, 80), Owners: owners}); err != nil {
 		t.Fatalf("apply IPv4-only policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -621,9 +633,10 @@ func TestLinuxEngineFlowEventRateLimitPersistsAcrossPolicyEpochs(t *testing.T) {
 	cgroupID := mustCgroupID(t, cgroup)
 	listener := listenEngineTestUDP(t)
 	port := uint16(listener.LocalAddr().(*net.UDPAddr).Port)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	set := engineTestPolicySet(t, cgroupID, port)
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("apply initial policy: %v", err)
 	}
 
@@ -646,7 +659,7 @@ func TestLinuxEngineFlowEventRateLimitPersistsAcrossPolicyEpochs(t *testing.T) {
 
 	changed := set
 	changed.NodeIPs = append(slices.Clone(set.NodeIPs), netip.MustParseAddr("192.0.2.99"))
-	if err := engine.Apply(context.Background(), changed); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: changed, Owners: owners}); err != nil {
 		t.Fatalf("apply second policy epoch: %v", err)
 	}
 	var persisted []bpfEventLimiterValue
@@ -685,8 +698,9 @@ func TestLinuxEngineAllowsReplyTrafficWithinPolicyEpoch(t *testing.T) {
 	cgroupID := mustCgroupID(t, cgroup)
 	server := listenEngineTestUDP(t)
 	serverPort := uint16(server.LocalAddr().(*net.UDPAddr).Port)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
-	if err := engine.Apply(context.Background(), engineReplyPolicySet(t, cgroupID, serverPort)); err != nil {
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineReplyPolicySet(t, cgroupID, serverPort), Owners: owners}); err != nil {
 		t.Fatalf("apply request policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -714,7 +728,7 @@ func TestLinuxEngineAllowsReplyTrafficWithinPolicyEpoch(t *testing.T) {
 		t.Fatalf("receive UDP request: %v", err)
 	}
 	stateKey, originalExpiry := engineConnectionStateForPorts(t, engine, cgroupID, flow.DirectionIngress, serverPort, uint16(client.Port))
-	if err := engine.Apply(context.Background(), engineReplyPolicySet(t, cgroupID, serverPort)); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineReplyPolicySet(t, cgroupID, serverPort), Owners: owners}); err != nil {
 		t.Fatalf("reapply unchanged request policy: %v", err)
 	}
 	if engine.active.PolicyEpoch != 1 {
@@ -818,11 +832,12 @@ func testLinuxEngineAllowsTCPReplyTraffic(t *testing.T, wildcardBits uint8) {
 	cgroupID := mustCgroupID(t, cgroup)
 	server := listenEngineTestTCP(t)
 	serverPort := uint16(server.Addr().(*net.TCPAddr).Port)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	set := engineTCPReplyPolicySet(t, cgroupID, serverPort)
 	set.Rules[0].Port &^= (1 << wildcardBits) - 1
 	set.Rules[0].PortWildcardBits = wildcardBits
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("apply TCP request policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -857,7 +872,7 @@ func testLinuxEngineAllowsTCPReplyTraffic(t *testing.T, wildcardBits uint8) {
 	if string(request) != "request" {
 		t.Fatalf("TCP request = %q, want request", request)
 	}
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("reapply unchanged TCP policy: %v", err)
 	}
 	if engine.active.PolicyEpoch != 1 {
@@ -884,9 +899,10 @@ func TestLinuxEngineReplyStateExpiresAcrossReusedSlot(t *testing.T) {
 	cgroupID := mustCgroupID(t, cgroup)
 	server := listenEngineTestUDP(t)
 	serverPort := uint16(server.LocalAddr().(*net.UDPAddr).Port)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	set := engineReplyPolicySet(t, cgroupID, serverPort)
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("apply initial policy: %v", err)
 	}
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -917,10 +933,10 @@ func TestLinuxEngineReplyStateExpiresAcrossReusedSlot(t *testing.T) {
 	// entry remains physically present under epoch 1 but cannot match epoch 3.
 	changed := set
 	changed.NodeIPs = append(slices.Clone(set.NodeIPs), netip.MustParseAddr("192.0.2.99"))
-	if err := engine.Apply(context.Background(), changed); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: changed, Owners: owners}); err != nil {
 		t.Fatalf("apply epoch 2: %v", err)
 	}
-	if err := engine.Apply(context.Background(), set); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: set, Owners: owners}); err != nil {
 		t.Fatalf("apply epoch 3: %v", err)
 	}
 	if active := engine.engineCore.active; active != (activeConfiguration{Slot: 1, PolicyEpoch: 3}) {
@@ -952,7 +968,8 @@ func TestLinuxEngineConcurrentTrafficSeesCompletePolicyEpoch(t *testing.T) {
 	listenerB := listenEngineTestUDP(t)
 	portA := uint16(listenerA.LocalAddr().(*net.UDPAddr).Port)
 	portB := uint16(listenerB.LocalAddr().(*net.UDPAddr).Port)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	policyA := engineTestPolicySet(t, cgroupID, portA)
 	policyB := engineTestPolicySet(t, cgroupID, portB)
 	// Leave at least one minimum-sized batch after the first full batch.
@@ -965,7 +982,7 @@ func TestLinuxEngineConcurrentTrafficSeesCompletePolicyEpoch(t *testing.T) {
 		policyA.Rules = append(policyA.Rules, rule)
 		policyB.Rules = append(policyB.Rules, rule)
 	}
-	if err := engine.Apply(context.Background(), policyA); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: policyA, Owners: owners}); err != nil {
 		t.Fatalf("apply initial policy: %v", err)
 	}
 	assertEngineRuleSnapshot(t, engine, policyA)
@@ -1010,7 +1027,7 @@ func TestLinuxEngineConcurrentTrafficSeesCompletePolicyEpoch(t *testing.T) {
 		if update%2 == 0 {
 			candidate = policyB
 		}
-		if err := engine.Apply(context.Background(), candidate); err != nil {
+		if err := engine.Apply(context.Background(), Candidate{Policy: candidate, Owners: owners}); err != nil {
 			t.Fatalf("apply concurrent candidate %d: %v", update+2, err)
 		}
 		assertEngineRuleSnapshot(t, engine, candidate)
@@ -1138,16 +1155,16 @@ func TestLinuxEngineRealCandidateAttachFailurePreservesActivePolicy(t *testing.T
 	candidateListener := listenEngineTestUDP(t)
 	activePort := uint16(activeListener.LocalAddr().(*net.UDPAddr).Port)
 	candidatePort := uint16(candidateListener.LocalAddr().(*net.UDPAddr).Port)
-	cgroupPaths := map[uint64]string{activeID: activeCgroup}
-	engine := newLinuxEngineForTest(t, cgroupPaths)
-	if err := engine.Apply(context.Background(), engineTestPolicySet(t, activeID, activePort)); err != nil {
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, activeCgroup)
+	if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, activeID, activePort), Owners: owners}); err != nil {
 		t.Fatalf("apply active policy: %v", err)
 	}
 	// This cgroup becomes runnable after the active policy is installed. It has
 	// no link until a subsequent candidate successfully includes it.
 	candidateCgroup := createSubCgroup(t, parent, "candidate")
 	candidateID := mustCgroupID(t, candidateCgroup)
-	cgroupPaths[candidateID] = candidateCgroup
+	owners = cgroupOwners(t, activeCgroup, candidateCgroup)
 	reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
 	if err != nil {
 		t.Fatalf("create flow event reader: %v", err)
@@ -1158,7 +1175,7 @@ func TestLinuxEngineRealCandidateAttachFailurePreservesActivePolicy(t *testing.T
 	workingLinker := engine.engineCore.linker
 	engine.engineCore.linker = failingEngineSubjectLinker{cgroupID: candidateID, err: injectedErr}
 	candidate := compileEngineTestPolicySet(t, []uint64{activeID, candidateID}, []string{"Egress"}, []uint16{candidatePort}, nil, nil, nil)
-	if err := engine.Apply(context.Background(), candidate); !errors.Is(err, injectedErr) {
+	if err := engine.Apply(context.Background(), Candidate{Policy: candidate, Owners: owners}); !errors.Is(err, injectedErr) {
 		t.Fatalf("candidate apply error = %v, want injected link failure", err)
 	}
 	if got, want := engine.engineCore.active, (activeConfiguration{Slot: 1, PolicyEpoch: 1}); got != want {
@@ -1189,7 +1206,7 @@ func TestLinuxEngineRealCandidateAttachFailurePreservesActivePolicy(t *testing.T
 	runUDPSendHelperInCgroup(t, candidateCgroup, fmt.Sprintf("127.0.0.1:%d", activePort))
 	assertEngineUDPDelivery(t, activeListener, true)
 	engine.engineCore.linker = workingLinker
-	if err := engine.Apply(context.Background(), candidate); err != nil {
+	if err := engine.Apply(context.Background(), Candidate{Policy: candidate, Owners: owners}); err != nil {
 		t.Fatalf("retry candidate policy after link failure: %v", err)
 	}
 	if _, linked := engine.links[candidateID]; !linked {
@@ -1220,8 +1237,9 @@ func TestLinuxEngineKernelMapWriteFailurePreservesActivePackets(t *testing.T) {
 			newListener := listenEngineTestUDP(t)
 			oldPort := uint16(oldListener.LocalAddr().(*net.UDPAddr).Port)
 			newPort := uint16(newListener.LocalAddr().(*net.UDPAddr).Port)
-			engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
-			if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, oldPort)); err != nil {
+			engine := newLinuxEngineForTest(t)
+			owners := cgroupOwners(t, cgroup)
+			if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, oldPort), Owners: owners}); err != nil {
 				t.Fatalf("apply active policy: %v", err)
 			}
 			reader, err := ringbuf.NewReader(engine.store.maps[engineFlowEventsPinName])
@@ -1235,7 +1253,7 @@ func TestLinuxEngineKernelMapWriteFailurePreservesActivePackets(t *testing.T) {
 			if err := engine.store.maps[tc.mapName].Freeze(); err != nil {
 				t.Fatalf("freeze %s map: %v", tc.mapName, err)
 			}
-			if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, newPort)); !errors.Is(err, unix.EPERM) {
+			if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, newPort), Owners: owners}); !errors.Is(err, unix.EPERM) {
 				t.Fatalf("candidate map write error = %v, want EPERM from frozen %s map", err, tc.mapName)
 			}
 			if got, want := engine.active, (activeConfiguration{Slot: 1, PolicyEpoch: 1}); got != want {
@@ -1291,10 +1309,11 @@ func TestLinuxEngineRollsBackPartialRuleBatch(t *testing.T) {
 
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
-	engine := newLinuxEngineForTest(t, map[uint64]string{cgroupID: cgroup})
+	engine := newLinuxEngineForTest(t)
+	owners := cgroupOwners(t, cgroup)
 	ctx := t.Context()
 	initial := engineTestPolicySet(t, cgroupID, 40000)
-	if err := engine.Apply(ctx, initial); err != nil {
+	if err := engine.Apply(ctx, Candidate{Policy: initial, Owners: owners}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1324,7 +1343,7 @@ func TestLinuxEngineRollsBackPartialRuleBatch(t *testing.T) {
 		}
 	}
 	engine.engineCore.store = invalidRuleBatchStore{engine.store}
-	err = engine.Apply(ctx, candidate)
+	err = engine.Apply(ctx, Candidate{Policy: candidate, Owners: owners})
 	engine.engineCore.store = engine.store
 	engine.store.checkpoint = nil
 	if !errors.Is(err, unix.EINVAL) || !sawPartialWrite {
@@ -1342,7 +1361,7 @@ func TestLinuxEngineRollsBackPartialRuleBatch(t *testing.T) {
 	if err := rules.Lookup(&activeKey, &value); err != nil || value != 1 {
 		t.Fatalf("committed rule after failure: value=%d, err=%v", value, err)
 	}
-	if err := engine.Apply(ctx, candidate); err != nil {
+	if err := engine.Apply(ctx, Candidate{Policy: candidate, Owners: owners}); err != nil {
 		t.Fatalf("retry valid candidate: %v", err)
 	}
 	if engine.active != (activeConfiguration{Slot: 0, PolicyEpoch: 2}) || engine.pendingCleanup != nil {
@@ -1356,18 +1375,18 @@ func TestLinuxEngineRollsBackPartialRuleBatch(t *testing.T) {
 
 type invalidRuleBatchStore struct{ *linuxEngineStore }
 
-func (s invalidRuleBatchStore) PopulateSlot(ctx context.Context, slot uint32, encoded encodedPolicySet) error {
+func (s invalidRuleBatchStore) PopulateSlot(ctx context.Context, slot uint32, encoded encodedPolicySet, owners map[uint64]WorkloadIdentity) error {
 	encoded.Rules = slices.Clone(encoded.Rules)
 	// Model a kernel rejection after the earlier keys in this batch were written.
 	encoded.Rules[len(encoded.Rules)-1].PrefixLength = ^uint32(0)
-	return s.linuxEngineStore.PopulateSlot(ctx, slot, encoded)
+	return s.linuxEngineStore.PopulateSlot(ctx, slot, encoded, owners)
 }
 
 func TestLinuxEngineRetiredSlotQuiescenceIgnoresCurrentTraffic(t *testing.T) {
 	requireLinuxEBPFRoot(t)
 
-	engine := newLinuxEngineForTest(t, nil)
-	if err := engine.Apply(context.Background(), policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}); err != nil {
+	engine := newLinuxEngineForTest(t)
+	if err := engine.Apply(context.Background(), Candidate{Policy: policy.PolicySet{NodeIPs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}); err != nil {
 		t.Fatalf("activate slot 1: %v", err)
 	}
 	counterMap := engine.store.maps["in_flight"]
@@ -1397,13 +1416,13 @@ func TestLinuxEngineRepeatedApplyCloseReleasesOwnedResources(t *testing.T) {
 
 	cgroup := createTestCgroup(t)
 	cgroupID := mustCgroupID(t, cgroup)
-	paths := map[uint64]string{cgroupID: cgroup}
 	for cycle := range 3 {
-		engine := newLinuxEngineForTest(t, paths)
+		engine := newLinuxEngineForTest(t)
+		owners := cgroupOwners(t, cgroup)
 		stableMaps := snapshotEngineMaps(t, engine)
 		for update := range 6 {
 			port := uint16(10_000 + cycle*10 + update)
-			if err := engine.Apply(context.Background(), engineTestPolicySet(t, cgroupID, port)); err != nil {
+			if err := engine.Apply(context.Background(), Candidate{Policy: engineTestPolicySet(t, cgroupID, port), Owners: owners}); err != nil {
 				t.Fatalf("cycle %d apply %d: %v", cycle, update, err)
 			}
 			assertEngineMapsStable(t, engine, stableMaps)
@@ -1607,18 +1626,37 @@ func TestCgroupUDPLoopHelper(t *testing.T) {
 	}
 }
 
-func newLinuxEngineForTest(t *testing.T, cgroupPaths map[uint64]string) *LinuxEngine {
+// Direct engine fixtures use real filesystem identities with synthetic
+// runtime IDs. Keep live owners in the snapshot even after policy deletion.
+func testCgroupOwner(t *testing.T, path string) WorkloadIdentity {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel("/sys/fs/cgroup", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return WorkloadIdentity{CgroupID: st.Ino, Device: uint64(st.Dev), Path: relative,
+		PodUID: "11111111-2222-3333-4444-555555555555", ContainerID: fmt.Sprintf("%064x", st.Ino)}
+}
+
+func cgroupOwners(t *testing.T, paths ...string) map[uint64]WorkloadIdentity {
+	t.Helper()
+	owners := make(map[uint64]WorkloadIdentity, len(paths))
+	for _, path := range paths {
+		owner := testCgroupOwner(t, path)
+		owners[owner.CgroupID] = owner
+	}
+	return owners
+}
+
+func newLinuxEngineForTest(t *testing.T) *LinuxEngine {
 	t.Helper()
 	engine, err := NewLinuxEngine(context.Background(), LinuxEngineOptions{
 		CgroupRoot: "/sys/fs/cgroup",
 		BPFFSRoot:  createEngineTestBPFFSRoot(t),
-		ResolveCgroupPath: func(_ context.Context, cgroupID uint64) (string, error) {
-			path, ok := cgroupPaths[cgroupID]
-			if !ok {
-				return "", fmt.Errorf("cgroup %d has no test path", cgroupID)
-			}
-			return path, nil
-		},
 		AgentEpoch: 42,
 	})
 	if err != nil {
@@ -1910,7 +1948,8 @@ type failingEngineSubjectLinker struct {
 	err      error
 }
 
-func (l failingEngineSubjectLinker) Attach(_ context.Context, cgroupID uint64) (io.Closer, error) {
+func (l failingEngineSubjectLinker) Attach(_ context.Context, owner WorkloadIdentity) (io.Closer, error) {
+	cgroupID := owner.CgroupID
 	if cgroupID == l.cgroupID {
 		return nil, l.err
 	}

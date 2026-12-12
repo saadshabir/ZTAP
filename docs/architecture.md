@@ -12,8 +12,8 @@ each failure. Record any intentional change to these observations separately.
 | --- | --- |
 | Desired policy and workload facts | Kubernetes supplies NetworkPolicies, Pods, Namespaces and the local Node. [Informers](../internal/cli/native_agent_linux.go) supply a synchronized local view. Separate cache reads can span resource versions. Events request a full reconciliation. |
 | Bootstrap | [Node initializer](../internal/cli/node_init_linux.go) writes the last verified record in the shared run directory. The agent authenticates its own cgroup at startup. |
-| Proposed workload identities | [Resolver](../internal/cli/k8s_policy_snapshot_linux.go) publishes paths and identities together after conflict checks. Its lookup cache is disposable. A successful resolution can precede a failed compilation or apply. |
-| Proposed policy | [Compiler](../internal/policy/compiler.go) owns subject isolation, quarantine, IPs, rules and diagnostics. [Reconciliation](../internal/enforcer/native_engine.go) adds classifications. The engine still obtains identity facts through resolver callbacks. |
+| Resolved workloads | The [resolver](../internal/cli/k8s_policy_snapshot_linux.go) returns compiler facts and a fresh map of complete runtime identities from one pass. Only the reconciliation loop uses the lookup cache. Later resolutions cannot change earlier snapshots. |
+| Proposed enforcement | The [compiler](../internal/policy/compiler.go) owns subject isolation, quarantine, IPs, rules and diagnostics. [Reconciliation](../internal/enforcer/native_engine.go) adds classifications and passes the policy and owners together as one [candidate](../internal/enforcer/engine.go). Diagnostics stay with the agent. |
 | Committed enforcement | The pinned active configuration selects the slot and policy epoch read by the packet programs. [Linux persistence](../internal/enforcer/persistence_linux.go) verifies durable ownership, maps, programs and links. The [engine core](../internal/enforcer/engine_core.go) serializes changes and caches the normalized committed set. |
 | Observations | The agent owns readiness, diagnostics and retry timers. [Flow attribution](../internal/cli/flow_attribution_linux.go) associates Pod metadata with epochs around the flip. A log, metric or returned candidate alone cannot establish a commit. |
 
@@ -53,7 +53,8 @@ coverage requires the [pre-runtime gate](deployment.md#reboot-protection-on-syst
 2. Resolve local non-host-network running containers, including init and
    ephemeral containers. Use the runtime UID (verified against the mirror
    identity for static Pods), full containerd ID, relative path, device and
-   cgroup ID. Recheck filesystem identity on use. A missing CRI ID is pending.
+   cgroup ID. Preserve the mirror UID for flow attribution. Reject redirected
+   container paths and recheck device and inode on cache hits. A missing CRI ID is pending.
    A reported resolution failure on a selected Pod aborts compilation even
    if some containers resolved. An unselected Pod can contribute just its
    resolved IDs. Unresolved running containers with IDs schedule another
@@ -66,17 +67,22 @@ coverage requires the [pre-runtime gate](deployment.md#reboot-protection-on-syst
    contribute rules. Selected IPv6 workloads are quarantined in the affected
    directions. Phase 1 corrected the Phase 0 behavior that accepted an
    exclusion equal to its parent CIDR. Each exclusion must be a strict subnet.
-4. Validate the compiled set, then append sorted, unique classifications for
-   all resolved local ordinary cgroups. Limits are 16,384 subjects, 16,384
-   classifications and 16,384 rule entries including Node and self addresses.
-   Engine encoding checks the completed set. Dry run skips that final engine
-   check, guard checks and durable identity validation and never reports ready.
-5. With guard owners installed, every subject must be classified. Before
+4. Append sorted, unique classifications for all resolved local ordinary
+   cgroups. Phase 2 [validates ownership](../internal/enforcer/candidate.go)
+   and capacity on the completed native candidate before dry run or apply.
+   Every subject must be classified and each classification must have exactly
+   one complete owner. Limits are 16,384 subjects, 16,384 classifications
+   and 16,384 rule entries including Node and self addresses. Dry run skips
+   kernel and durable state checks and never reports ready.
+5. Linux independently checks the candidate against the installed guard. Before
    accepting even an identical snapshot, check committed subjects **and**
    classifications against durable owners. A live owner must match current
    identity facts. Missing or inconsistent live evidence defers the entire
-   candidate. Confirmed disappearance permits retirement. A verified live
-   workload can lose its isolation while remaining classified.
+   candidate. Confirmed disappearance permits retirement, but a stale proposal
+   that still names the departed owner must be refreshed. A verified live
+   workload can lose its isolation while remaining classified. Linux reopens
+   each relative path under its cgroup root for classification and verifies
+   the actual descriptor used to attach subject programs.
 
 ## Publication and recovery
 
@@ -120,7 +126,8 @@ exercise actual kernel objects and cluster continuity separately.
 
 | Boundary | Characterization tests |
 | --- | --- |
-| Selected versus ordinary resolution, initial failure and retry | [Partial resolution](../internal/enforcer/native_engine_test.go), [agent loop](../internal/cli/native_agent_linux_test.go), [live identity](../internal/cli/recovered_identity_linux_test.go) |
+| Candidate equivalence, ownership conflicts and dry-run capacity | [Normalized slots and identities](../internal/enforcer/native_engine_test.go), [container replacement](../internal/cli/workload_index_linux_test.go), [agent loop and limits](../internal/cli/native_agent_linux_test.go) |
+| Incomplete and recovered identities | [Running status](../internal/cli/recovered_identity_linux_test.go), [live owners and replacement](../internal/enforcer/recovered_subject_linux_integration_test.go) |
 | Identical and classification-only sets, interrupted slots, flip and lifecycle failures | [Recovered engine](../internal/enforcer/recovery_test.go), [transaction ordering](../internal/enforcer/engine_core_test.go) |
 | Guarded versus unguarded candidates and interrupted upgrades | [Guard precondition](../internal/enforcer/engine_linux_test.go), [privileged checkpoint recovery](../internal/enforcer/guard_linux_integration_test.go) |
 | Accepted and rejected policies, quarantine and capacity | [Offline inputs](../internal/policy/native_test.go), [compiler](../internal/policy/compiler_test.go) |

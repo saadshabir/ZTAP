@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -468,11 +469,11 @@ type lastKnownGoodTestEngine struct {
 	fail    error
 }
 
-func (e *lastKnownGoodTestEngine) Apply(_ context.Context, set policy.PolicySet) error {
+func (e *lastKnownGoodTestEngine) Apply(_ context.Context, candidate enforcer.Candidate) error {
 	if e.fail != nil {
 		return e.fail
 	}
-	e.applied = set
+	e.applied = candidate.Policy
 	return nil
 }
 
@@ -492,16 +493,21 @@ func TestNativeAgentReconciliationRetainsLastKnownGoodAfterApplyFailure(t *testi
 			PolicyTypes: &policyTypes,
 		},
 	}
-	input := policy.ResolutionInput{
-		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
-		Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
-		Pods: []policy.ResolvedPod{{
-			Namespace: "default",
-			Name:      "api",
-			Labels:    map[string]string{"app": "api"},
-			CgroupIDs: []uint64{42},
-			Local:     true,
-		}},
+	input := enforcer.ResolutionSnapshot{
+		Owners: map[uint64]enforcer.WorkloadIdentity{
+			42: {CgroupID: 42, Device: 1, Path: "scope", PodUID: "pod", ContainerID: strings.Repeat("a", 64)},
+		},
+		ResolutionInput: policy.ResolutionInput{
+			NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+			Pods: []policy.ResolvedPod{{
+				Namespace: "default",
+				Name:      "api",
+				Labels:    map[string]string{"app": "api"},
+				CgroupIDs: []uint64{42},
+				Local:     true,
+			}},
+		},
 	}
 	engine := &lastKnownGoodTestEngine{}
 	applyErr := errors.New("injected kernel apply failure")
@@ -739,7 +745,7 @@ func TestNativeAgentRetriesInitialUncertainIdentity(t *testing.T) {
 func TestNativeDryRunEngineHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := (nativeDryRunEngine{}).Apply(ctx, policy.PolicySet{}); err == nil {
+	if err := (nativeDryRunEngine{}).Apply(ctx, enforcer.Candidate{}); err == nil {
 		t.Fatal("dry-run Apply succeeded with canceled context")
 	}
 	if err := (nativeDryRunEngine{}).Close(); err != nil {
@@ -1401,5 +1407,31 @@ func TestNativeAgentResolutionFailureAtStartupAndAfterSuccess(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestDryRunChecksFinalClassificationCapacity(t *testing.T) {
+	input := enforcer.ResolutionSnapshot{
+		ResolutionInput: policy.ResolutionInput{
+			NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+			Pods:       []policy.ResolvedPod{{Name: "unselected", Local: true}},
+		},
+		Owners: make(map[uint64]enforcer.WorkloadIdentity),
+	}
+	pod := &input.Pods[0]
+	for id := uint64(1); id <= policy.MaxPolicySubjects+1; id++ {
+		pod.CgroupIDs = append(pod.CgroupIDs, id)
+		input.Owners[id] = enforcer.WorkloadIdentity{CgroupID: id, Device: 1, PodUID: "pod", Path: fmt.Sprintf("scope-%d", id), ContainerID: fmt.Sprintf("%064x", id)}
+		if id == policy.MaxPolicySubjects {
+			if _, err := enforcer.ReconcileNativePolicySnapshot(t.Context(), nativeDryRunEngine{}, nil, input); err != nil {
+				t.Fatalf("at capacity: %v", err)
+			}
+		}
+	}
+	_, err := enforcer.ReconcileNativePolicySnapshot(t.Context(), nativeDryRunEngine{}, nil, input)
+	var capacity policy.CapacityError
+	if !errors.As(err, &capacity) || capacity.Resource != "classifications" || capacity.Observed != policy.MaxPolicySubjects+1 {
+		t.Fatalf("over-capacity dry run: %v", err)
 	}
 }

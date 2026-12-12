@@ -74,13 +74,13 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 	// cgroup-link, and map paths are warm for the three retained samples.
 	for sample := 0; sample < phase5PacketSamples+1; sample++ {
 		root := createTestCgroup(t)
-		cgroupPaths := make(map[uint64]string, phase5ReferenceSubjects)
+		owners := make(map[uint64]WorkloadIdentity, phase5ReferenceSubjects)
 		subjectIDs := make([]uint64, 0, phase5ReferenceSubjects)
 		var cgroup string
 		for subjectIndex := 0; subjectIndex < phase5ReferenceSubjects; subjectIndex++ {
 			subjectCgroup := createSubCgroup(t, root, fmt.Sprintf("packet-performance-%03d-%03d", sample, subjectIndex))
 			subjectID := mustCgroupID(t, subjectCgroup)
-			cgroupPaths[subjectID] = subjectCgroup
+			owners[subjectID] = testCgroupOwner(t, subjectCgroup)
 			subjectIDs = append(subjectIDs, subjectID)
 			if subjectIndex == 0 {
 				cgroup = subjectCgroup
@@ -98,21 +98,14 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 		engine, err := NewLinuxEngine(context.Background(), LinuxEngineOptions{
 			CgroupRoot: "/sys/fs/cgroup",
 			BPFFSRoot:  createEngineTestBPFFSRoot(t),
-			ResolveCgroupPath: func(_ context.Context, id uint64) (string, error) {
-				subjectCgroup, ok := cgroupPaths[id]
-				if !ok {
-					return "", fmt.Errorf("unknown packet-performance cgroup %d", id)
-				}
-				return subjectCgroup, nil
-			},
 			AgentEpoch: uint64(100 + sample),
 		})
 		if err != nil {
 			t.Fatalf("create packet-performance engine sample %d: %v", sample+1, err)
 		}
-		if err := engine.Apply(context.Background(), phase5PacketPolicySet(t, subjectIDs,
+		if err := engine.Apply(context.Background(), Candidate{Owners: owners, Policy: phase5PacketPolicySet(t, subjectIDs,
 			uint16(enforcedUDP.LocalAddr().(*net.UDPAddr).Port),
-			uint16(enforcedTCPListener.Addr().(*net.TCPAddr).Port))); err != nil {
+			uint16(enforcedTCPListener.Addr().(*net.TCPAddr).Port))}); err != nil {
 			_ = engine.Close()
 			t.Fatalf("apply packet-performance policy sample %d: %v", sample+1, err)
 		}

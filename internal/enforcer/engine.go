@@ -29,7 +29,7 @@ const (
 // Engine applies complete, kernel-neutral policy snapshots to one node.
 // Implementations own their programs, maps, links, and cleanup lifecycle.
 type Engine interface {
-	Apply(context.Context, policy.PolicySet) error
+	Apply(context.Context, Candidate) error
 	Close() error
 }
 
@@ -63,23 +63,28 @@ type MetricsProvider interface {
 	MetricsSnapshot(context.Context) (EngineMetricsSnapshot, error)
 }
 
-// CgroupPathResolver resolves the filesystem path corresponding to a kernel
-// cgroup ID. The caller owns the resolver and may back it with a cache.
-type CgroupPathResolver func(context.Context, uint64) (string, error)
+// ResolutionSnapshot pairs compiler input with the runtime identities observed
+// in the same pass. A static Pod's API UID stays in ResolutionInput.
+type ResolutionSnapshot struct {
+	policy.ResolutionInput
+	Owners map[uint64]WorkloadIdentity
+}
+
+// Candidate is one complete proposal. Treat its slices and owner map as
+// immutable. The engine retains only normalized policy and durable owners.
+type Candidate struct {
+	Policy policy.PolicySet
+	Owners map[uint64]WorkloadIdentity
+}
 
 // LinuxEngineOptions contains the operating-system resources required by the
 // Linux eBPF engine. The caller must hold the node's agent lock before recovery
 // and for the entire controller lifetime.
 type LinuxEngineOptions struct {
-	CgroupRoot        string
-	BPFFSRoot         string
-	ResolveCgroupPath CgroupPathResolver
-	AgentEpoch        uint64
-	Logger            *slog.Logger
-	// ResolveIdentity and ValidateIdentity bind committed subjects to complete
-	// runtime identities. Validation must also account for unisolated workloads.
-	ResolveIdentity  func(context.Context, uint64) (WorkloadIdentity, error)
-	ValidateIdentity func(context.Context, WorkloadIdentity) error
+	CgroupRoot string
+	BPFFSRoot  string
+	AgentEpoch uint64
+	Logger     *slog.Logger
 	// ObserveCheckpoint supports deterministic Linux fault injection. The
 	// production agent leaves it nil; it must not change policy semantics.
 	ObserveCheckpoint func(string)

@@ -147,9 +147,6 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 	if ctx == nil {
 		return nil, errors.New("engine context is nil")
 	}
-	if options.ResolveCgroupPath == nil {
-		return nil, errors.New("cgroup path resolver is required")
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -199,10 +196,10 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 		agentStatusPin:   filepath.Join(bpffsRoot, "ztap", engineAgentStatusPinName),
 		activeConfigSpec: spec.Maps["active_config"].InnerMap.Copy(), logger: options.Logger,
 		agentEpoch: options.AgentEpoch, statusState: engineStateStarting,
-		cgroupRoot: cgroupRoot, resolveIdentity: options.ResolveIdentity, validateIdentity: options.ValidateIdentity,
-		owners: make(map[uint64]WorkloadIdentity), programs: make(map[ebpf.ProgramID]*ebpf.Program),
+		cgroupRoot: cgroupRoot,
+		owners:     make(map[uint64]WorkloadIdentity), programs: make(map[ebpf.ProgramID]*ebpf.Program),
 		checkpoint: options.ObserveCheckpoint,
-		guard:      options.Guard, guardOwners: make(map[uint64]durableGuardOwner), guardLinks: make(map[uint64][3]link.Link), resolvePath: options.ResolveCgroupPath,
+		guard:      options.Guard, guardOwners: make(map[uint64]durableGuardOwner), guardLinks: make(map[uint64][3]link.Link),
 	}
 	// On startup failure, close local descriptors and preserve live enforcement.
 	defer func() {
@@ -305,7 +302,7 @@ func newPersistentLinuxEngineWithSpec(ctx context.Context, options LinuxEngineOp
 	if err := store.retirePrograms(links, candidates); err != nil {
 		return nil, err
 	}
-	linker := &linuxSubjectLinker{cgroupRoot: cgroupRoot, resolvePath: options.ResolveCgroupPath,
+	linker := &linuxSubjectLinker{
 		egress: store.collection.Programs["ztap_egress"], ingress: store.collection.Programs["ztap_ingress"],
 		cgroupStorage: store.maps["attached_cgroup"], store: store}
 	core := newEngineCore(store, linker, options.Logger)
@@ -569,11 +566,8 @@ func (s *linuxEngineStore) recoverPolicySlots() (activeConfiguration, encodedPol
 }
 
 func ownerToDisk(owner WorkloadIdentity) (durableOwner, error) {
-	if owner.CgroupID == 0 || owner.Path == "" || filepath.IsAbs(owner.Path) || filepath.Clean(owner.Path) != owner.Path || owner.Path == "." || owner.Path == ".." || strings.HasPrefix(owner.Path, "../") || strings.ContainsRune(owner.Path, 0) || len(owner.Path) >= 512 || len(owner.PodUID) >= 64 || len(owner.ContainerID) > 64 {
-		return durableOwner{}, errors.New("invalid durable workload identity")
-	}
-	if strings.ContainsRune(owner.PodUID, 0) || strings.ContainsRune(owner.ContainerID, 0) {
-		return durableOwner{}, errors.New("invalid durable runtime identity")
+	if err := owner.validateDurable(); err != nil {
+		return durableOwner{}, err
 	}
 	value := durableOwner{CgroupID: owner.CgroupID, Device: owner.Device}
 	copy(value.PodUID[:], owner.PodUID)
@@ -605,31 +599,41 @@ func (s *linuxEngineStore) recoverOwners() error {
 	return iter.Err()
 }
 
+// openOwner verifies the actual descriptor used for attachment. A path that
+// now resolves to a different location cannot supply ownership evidence.
+func (s *linuxEngineStore) openOwner(owner WorkloadIdentity) (*os.File, error) {
+	path := filepath.Join(s.cgroupRoot, owner.Path)
+	file, resolved, err := openValidatedCgroup(s.cgroupRoot, path, owner.CgroupID)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if resolved != path || uint64(st.Dev) != owner.Device {
+		_ = file.Close()
+		return nil, errors.New("cgroup filesystem identity changed")
+	}
+	return file, nil
+}
+
 // Missing/replaced cgroups are kernel evidence of termination. An API omission
 // or a permissions/read error is uncertainty and never authorizes removal.
 func (s *linuxEngineStore) ownerLive(owner WorkloadIdentity) (bool, error) {
-	file, _, err := openValidatedCgroup(s.cgroupRoot, filepath.Join(s.cgroupRoot, owner.Path), owner.CgroupID)
+	file, err := s.openOwner(owner)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errCgroupReplaced) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = file.Close() }()
-	var st unix.Stat_t
-	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
-		return false, err
-	}
-	if uint64(st.Dev) != owner.Device {
-		return false, errors.New("committed cgroup filesystem identity changed")
-	}
+	_ = file.Close()
 	return true, nil
 }
 
-func (s *linuxEngineStore) ValidateCandidate(ctx context.Context, candidate encodedPolicySet) error {
-	if err := s.validateGuardCandidate(candidate); err != nil {
-		return err
-	}
+func (s *linuxEngineStore) ValidateCandidate(ctx context.Context, candidate Candidate) error {
 	zero := uint32(0)
 	var active bpfActiveConfig
 	if err := s.activeConfigMap.Lookup(&zero, &active); err != nil {
@@ -669,48 +673,31 @@ func (s *linuxEngineStore) ValidateCandidate(ctx context.Context, candidate enco
 		if err != nil {
 			return fmt.Errorf("%w: cgroup %d: %w", ErrIdentityUncertain, id, err)
 		}
+		proposed, present := candidate.Owners[id]
 		if !live {
+			if present {
+				return fmt.Errorf("%w: candidate still references departed cgroup %d", ErrIdentityUncertain, id)
+			}
 			continue
 		}
-		if s.validateIdentity != nil {
-			if err := s.validateIdentity(ctx, owner); err != nil {
-				return fmt.Errorf("%w: live cgroup %d: %w", ErrIdentityUncertain, id, err)
-			}
+		if !present || proposed != owner {
+			return fmt.Errorf("%w: live cgroup %d lacks matching candidate ownership", ErrIdentityUncertain, id)
 		}
 	}
-	return nil
+	return candidate.validateOwners(len(s.guardOwners) != 0)
 }
 
-func (s *linuxEngineStore) rememberOwner(ctx context.Context, id uint64, path string) error {
-	file, resolved, err := openValidatedCgroup(s.cgroupRoot, path, id)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
-	var st unix.Stat_t
-	if err := unix.Fstat(int(file.Fd()), &st); err != nil {
-		return err
-	}
-	relative, err := filepath.Rel(s.cgroupRoot, resolved)
-	if err != nil {
-		return err
-	}
-	owner := WorkloadIdentity{CgroupID: id, Device: uint64(st.Dev), Path: relative}
-	if s.resolveIdentity != nil {
-		owner, err = s.resolveIdentity(ctx, id)
-		if err != nil {
-			return err
+func (s *linuxEngineStore) rememberOwner(owner WorkloadIdentity) error {
+	id := owner.CgroupID
+	if existing, ok := s.owners[id]; ok {
+		if existing != owner {
+			return errors.New("cgroup identity conflicts with persisted ownership")
 		}
-		if owner.CgroupID != id || owner.Device != uint64(st.Dev) || owner.Path != relative || owner.PodUID == "" || len(owner.ContainerID) != 64 {
-			return errors.New("resolver returned incomplete or inconsistent workload ownership")
-		}
+		return nil
 	}
 	value, err := ownerToDisk(owner)
 	if err != nil {
 		return err
-	}
-	if existing, ok := s.owners[id]; ok && existing != owner {
-		return errors.New("cgroup identity conflicts with persisted ownership")
 	}
 	if err := s.maps[ownerMapName].Put(&id, &value); err != nil {
 		return err
@@ -1126,26 +1113,23 @@ func (p *durableLinkPair) Remove() error {
 	return nil
 }
 
-func (l *linuxSubjectLinker) Attach(ctx context.Context, id uint64) (io.Closer, error) {
+func (l *linuxSubjectLinker) Attach(ctx context.Context, owner WorkloadIdentity) (io.Closer, error) {
 	if ctx == nil {
 		return nil, errors.New("attach cgroup context is nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path, err := l.resolvePath(ctx, id)
+	id := owner.CgroupID
+	cgroup, err := l.store.openOwner(owner)
 	if err != nil {
 		return nil, err
 	}
-	if err := l.store.rememberOwner(ctx, id, path); err != nil {
+	defer func() { _ = cgroup.Close() }()
+	if err := l.store.rememberOwner(owner); err != nil {
 		return nil, err
 	}
 	pair := &durableLinkPair{store: l.store, cgroupID: id}
-	cgroup, _, err := openValidatedCgroup(l.cgroupRoot, path, id)
-	if err != nil {
-		return pair, err
-	}
-	defer func() { _ = cgroup.Close() }()
 	for direction := range pair.links {
 		if err := ctx.Err(); err != nil {
 			return pair, err
