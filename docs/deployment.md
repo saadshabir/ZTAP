@@ -149,8 +149,25 @@ kubectl --context YOUR_CONTEXT -n ztap-system rollout status daemonset/ztap-agen
 kubectl --context YOUR_CONTEXT -n ztap-system get pods -l app=ztap-agent -o wide
 ```
 
-Check that an agent is Ready on each intended node. Then validate and apply
-your native NetworkPolicy documents. [Policy examples](policies.md#examples)
+Compare both Pod lists with the intended Linux nodes by node name. The
+initializer tolerates all taints. The agent explicitly tolerates control-plane
+and master NoSchedule taints, so a custom taint can leave a node with only
+the initializer even when both rollouts succeed.
+
+```sh
+kubectl --context YOUR_CONTEXT get nodes -l kubernetes.io/os=linux -o wide
+kubectl --context YOUR_CONTEXT -n ztap-system get pods -l 'app in (ztap-node-init,ztap-agent)' -o wide
+```
+
+Check for an initializer and a Ready agent on each intended node, including
+newly added nodes. [Readiness](#health-and-metrics) means the agent applied
+a snapshot with no local quarantine. The agent can still be Ready while
+the inherited guard blocks unclassified containers in unselected Pods.
+Check `ztap_unresolved_running_containers` for pending cgroup lookups and
+review the [bootstrap assumptions](architecture.md#node-coverage-and-bootstrap).
+
+Then validate and apply your native NetworkPolicy documents.
+[Policy examples](policies.md#examples)
 
 For an existing compatible kind cluster named `ztap`, load the development
 image and apply the original manifest. Run the same rollout checks with

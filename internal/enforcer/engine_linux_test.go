@@ -472,3 +472,32 @@ func TestLinuxEngineAgentStatusWriteSerializesLifecycleChanges(t *testing.T) {
 			published[0].LifecycleState, published[1].LifecycleState)
 	}
 }
+
+func TestGuardCandidateRequiresClassificationOnlyWithGuardOwners(t *testing.T) {
+	set := testPolicySet(10)
+	for _, tc := range []struct {
+		name           string
+		classified     []uint64
+		wantGuardError bool
+	}{
+		{"absent", nil, true},
+		{"other workload only", []uint64{20}, true},
+		{"selected and ordinary", []uint64{10, 20}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set.ClassifiedCgroups = tc.classified
+			candidate, err := encodePolicySet(0, set)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &linuxEngineStore{}
+			if err := store.validateGuardCandidate(candidate); err != nil {
+				t.Fatalf("unguarded fixture: %v", err)
+			}
+			store.guardOwners = map[uint64]durableGuardOwner{1: {}}
+			if err := store.validateGuardCandidate(candidate); (err != nil) != tc.wantGuardError {
+				t.Fatalf("guard validation = %v, want error %t", err, tc.wantGuardError)
+			}
+		})
+	}
+}

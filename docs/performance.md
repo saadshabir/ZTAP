@@ -30,10 +30,10 @@ quota and Kubernetes `1.36.4`, with kindnet's policy controller disabled.
 
 | Measurement | Result | Scope |
 | --- | ---: | --- |
-| Direct engine apply p95 | 45.171 ms | Real cgroup creation, map population, policy flip, and link attachment |
+| Warm engine update p95 | 45.171 ms | Same policy reapplied to attached cgroups after two warm-ups. That engine still repopulated and flipped slots |
 | Native reconciliation p95 | 146.319 ms | Synchronized fake informer cache and real engine apply; excludes API list latency and fixed debounce |
-| Initial activation p95 | 417.027 ms | Fake informer startup, cgroup resolution, compilation, and real engine apply |
-| Informer event to active epoch p95 | 103.956 ms | Synchronized fake cache, fixed debounce, compilation, and real engine apply |
+| Initial activation p95 | 417.027 ms | Fake-client startup through observed activation and shutdown, including metrics polling |
+| Policy update to observed epoch p95 | 103.956 ms | Fake-client update, debounce, compilation, apply and metrics polling |
 | New Pod classification p95 | 103.284 ms | Newly Running Pod in a fake cache with its cgroup already created; excludes API-server and runtime startup |
 | Orderly restart p95 | 314.103 ms | Process-owned engine shutdown, replacement startup, and initial apply |
 | SIGKILL to first allowed packet p95 | 3.453 ms | Link-owning child process and one selected cgroup; measures onset of fail-open, not recovery |
@@ -151,14 +151,19 @@ median of six samples across two runs per revision.
 | Reconcile snapshot with a no-op engine, policy change | 1.377 ms | 1.086 ms | 1.27× |
 | Reconcile snapshot with a no-op engine, Pod IP change | 1.307 ms | 1.027 ms | 1.27× |
 | Reconcile snapshot with a no-op engine, label selectors | 2.702 ms | 1.703 ms | 1.59× |
-| Full agent activation, fake Kubernetes API and real kernel enforcement | 212.27 ms | 109.39 ms | 1.94× |
-| Informer update to observed active epoch, same agent fixture | 104.06 ms | 103.65 ms | 1.00× |
+| Agent startup through observed activation and shutdown, fake API and real kernel enforcement | 212.27 ms | 109.39 ms | 1.94× |
+| Fake-client update to observed active epoch, same agent fixture | 104.06 ms | 103.65 ms | 1.00× |
 
-The agent now waits for each informer's store and initial event handlers to
-signal readiness. The full-agent fixture also resolves container cgroups,
-compiles policy and applies it to the kernel. Its event probe includes the
-50 ms debounce and polls metrics every 100 ms. The compiler used 470,597
-bytes per operation, down from 735,545, while allocations increased from
+The activation timer includes fake-client setup, informer synchronization,
+cgroup resolution, compilation, kernel apply, observation and agent shutdown.
+The event timer starts before the fake API update and stops when metrics
+show the next active epoch, before shutdown. It includes the 50 ms debounce.
+Both probes sleep 100 ms between metrics checks. A result near 104 ms can
+reflect the first poll after an update. Neither probe measures cluster
+propagation or exercises the deployed inherited guard.
+
+The compiler used 470,597 bytes per operation, down from 735,545, while
+allocations increased from
 3,826 to 3,892. The engine encoder went from 62 allocations to 11.
 
 In the separate three-sample real-kernel gate, changed-policy apply p95 fell
@@ -304,6 +309,25 @@ and includes the 50 ms debounce, so these samples do not resolve a material
 event-latency improvement.
 
 ### Linux performance harness
+
+The [direct apply test](../internal/enforcer/engine_linux_performance_test.go)
+creates cgroups and the engine before timing, then applies twice to warm
+both slots. Each timed call alternates one rule port and reuses the subject
+links. It includes map updates, publication and synchronous retirement work.
+It excludes initial attachment, compilation and the identical-snapshot path.
+
+The [agent tests](../internal/cli/native_agent_performance_test.go) use the
+activation and event boundaries described above. Pod-start timing runs from
+fake Pod creation with a pre-existing cgroup to observed classification
+and active metrics. Reconciliation alone uses the agent's first duration
+histogram sample, excluding the external poll, startup and shutdown. Pinned
+state can survive agent shutdown between samples. These fixtures omit the
+inherited guard. Use the separate guard tests for continuity evidence.
+
+Scope strings for direct apply, activation, events and Pod start were
+corrected after the [architecture baseline](architecture.md). Verify older
+artifacts with their producing revision's verifier. The strict verifier
+checks the exact strings, and historical samples have been left intact.
 
 Use a disposable Linux host with cgroup v2, mounted bpffs, and the privileges
 required by [the integration suite](development.md#test-layers). Pin the

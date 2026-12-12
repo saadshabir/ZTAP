@@ -194,7 +194,7 @@ func TestPhase5ReferenceFixtureApply(t *testing.T) {
 		ApplySamplesMS:   durationMilliseconds(samples),
 		ApplyP95MS:       float64(p95) / float64(time.Millisecond),
 		ApplyBudgetMS:    2000,
-		KernelPathScope:  "real cgroup creation, eBPF map population, policy flip, and cgroup link attachment",
+		KernelPathScope:  "warm policy-changing engine apply after two warm-ups on pre-created cgroups with existing subject links and no inherited guard",
 		MapMemory:        previousMapMemory,
 		MapMemorySamples: mapMemorySamples,
 		MapMemoryHistory: mapMemoryHistory,

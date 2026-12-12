@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/saadshabir/ZTAP/internal/policy"
@@ -125,5 +126,68 @@ func TestRecoveryRejectsMissingCommittedLinkWithoutMutation(t *testing.T) {
 	}
 	if len(store.calls) != 0 || engine.hasApplied {
 		t.Fatal("failed recovery changed state")
+	}
+}
+
+func TestRecoveredClassificationChangeAcrossPublicationFailures(t *testing.T) {
+	original := testPolicySet(10)
+	original.ClassifiedCgroups = []uint64{10}
+	encoded, err := encodePolicySet(0, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := activeConfiguration{Slot: 1, PolicyEpoch: 42}
+	store := &lifecycleFakeStore{fakePolicyStore: newFakePolicyStore()}
+	store.active, store.slots[1] = active, encoded
+	// A crash left a populated but uncommitted slot. Only active_config wins.
+	store.slots[0], err = encodePolicySet(0, testPolicySet(30))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := &preservingTestLink{}
+	linker := newFakeLinker(nil)
+	engine := newEngineCore(store, linker, nil)
+	if err := engine.recover(active, encoded, map[uint64]io.Closer{10: link}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Apply(t.Context(), original); err != nil {
+		t.Fatal(err)
+	}
+	if _, stale := store.slots[0]; stale || store.active != active {
+		t.Fatalf("identical recovery left stale slot or changed config: %v", store.calls)
+	}
+
+	changed := original
+	changed.ClassifiedCgroups = []uint64{10, 20}
+	store.flipErr = errors.New("publication failed")
+	if err := engine.Apply(t.Context(), changed); !errors.Is(err, store.flipErr) {
+		t.Fatalf("flip failure = %v", err)
+	}
+	if store.active != active || !equalEncodedPolicySets(store.slots[1], encoded) || len(store.slots) != 1 {
+		t.Fatalf("failed publication changed committed state: %+v", store)
+	}
+
+	store.flipErr = nil
+	store.markErr = errors.New("lifecycle failed")
+	if err := engine.Apply(t.Context(), changed); !errors.Is(err, store.markErr) {
+		t.Fatalf("lifecycle failure = %v", err)
+	}
+	committed := activeConfiguration{Slot: 0, PolicyEpoch: 43}
+	want, err := encodePolicySet(0, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.active != committed || !equalEncodedPolicySets(store.slots[0], want) ||
+		!slices.Equal(engine.ClassifiedCgroups(), []uint64{10, 20}) {
+		t.Fatalf("classification was not committed: %+v %v", store.active, engine.ClassifiedCgroups())
+	}
+	store.markErr = nil
+	store.calls = nil
+	changed.ClassifiedCgroups = []uint64{20, 10}
+	if err := engine.Apply(t.Context(), changed); err != nil {
+		t.Fatal(err)
+	}
+	if store.active != committed || len(store.calls) != 0 || store.markCalls != 3 || link.removed != 0 || len(linker.links) != 0 {
+		t.Fatalf("retry should only republish lifecycle: %+v calls=%v link=%+v", store, store.calls, link)
 	}
 }

@@ -1357,3 +1357,49 @@ func TestRunNativeKubernetesAgentFiltersLocalNodeList(t *testing.T) {
 		t.Fatal("agent did not shut down")
 	}
 }
+
+func TestNativeAgentResolutionFailureAtStartupAndAfterSuccess(t *testing.T) {
+	for _, initial := range []bool{true, false} {
+		name := "after success"
+		if initial {
+			name = "startup"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				status := &nativeAgentHTTP{reason: "starting"}
+				dirty := make(chan struct{}, 1)
+				calls := 0
+				reconcile := func() (policy.CompileResult, int, nativeSnapshotTelemetry, error) {
+					calls++
+					if !initial && calls == 1 {
+						signalNativeAgentDirty(dirty)
+						return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+					}
+					if !initial && calls == 3 {
+						if status.ready || status.reason != "apply_error" {
+							t.Fatalf("retry readiness = %t/%s", status.ready, status.reason)
+						}
+						cancel()
+						return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, nil
+					}
+					if !initial && !status.ready {
+						t.Fatal("first reconciliation did not establish readiness")
+					}
+					_, err := policy.CompileNativePolicies(nil, policy.ResolutionInput{})
+					return policy.CompileResult{}, 0, nativeSnapshotTelemetry{}, err
+				}
+				err := runNativeAgentReconciliation(ctx, dirty, nil, status, NativeAgentOptions{NodeName: "node-a"}, reconcile)
+				if initial {
+					var resolution policy.ResolutionError
+					if !errors.As(err, &resolution) || calls != 1 || status.ready || status.reason != "apply_error" {
+						t.Fatalf("startup error = %v, calls = %d, readiness = %t/%s", err, calls, status.ready, status.reason)
+					}
+				} else if err != nil || calls != 3 {
+					t.Fatalf("expected automatic retry after resolution failure, calls = %d, err = %v", calls, err)
+				}
+			})
+		})
+	}
+}
