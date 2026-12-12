@@ -285,7 +285,7 @@ func TestMonitorRejectsUnavailableReaderBeforeStarting(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "reader is unavailable") {
 		t.Fatalf("unavailable reader error = %v, want availability failure", err)
 	}
-	if monitor.IsRunning() {
+	if monitor.isRunning() {
 		t.Fatal("monitor became running with an unavailable reader")
 	}
 }
@@ -298,7 +298,7 @@ func TestMonitorRejectsCanceledContextBeforeStarting(t *testing.T) {
 	if err := monitor.Start(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("monitor.Start error = %v, want context.Canceled", err)
 	}
-	if monitor.IsRunning() {
+	if monitor.isRunning() {
 		t.Fatal("monitor became running with an already-canceled context")
 	}
 	monitor.mu.RLock()
@@ -513,7 +513,7 @@ func TestMonitorReportsTerminalReaderErrorAndClosesSubscribers(t *testing.T) {
 	if !errors.Is(monitor.Err(), wantErr) {
 		t.Fatalf("monitor.Err() = %v, want %v", monitor.Err(), wantErr)
 	}
-	if monitor.IsRunning() {
+	if monitor.isRunning() {
 		t.Fatal("monitor remains running after reader termination")
 	}
 	if err := monitor.Stop(); err != nil {
@@ -525,7 +525,7 @@ func TestMonitorNilSubscriptionContextReturnsClosedChannel(t *testing.T) {
 	monitor := NewMonitor(&testReader{})
 
 	for name, subscribe := range map[string]func(context.Context) <-chan FlowEvent{
-		"running subscription":      monitor.Subscribe,
+		"running subscription":      func(ctx context.Context) <-chan FlowEvent { return monitor.SubscribeWithDrops(ctx, false, nil) },
 		"before-start subscription": monitor.SubscribeBeforeStart,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -586,16 +586,13 @@ func TestMonitorStaleEventProcessorCannotStopNewRun(t *testing.T) {
 	monitor.stopCh = currentStop
 	monitor.runGeneration = 2
 	monitor.mu.Unlock()
-	currentEvents := monitor.Subscribe(t.Context())
+	currentEvents := monitor.SubscribeWithDrops(t.Context(), false, nil)
 
 	// This simulates the tail of generation 1 arriving after generation 2
 	// has already taken ownership of the monitor state.
 	monitor.processEvents(t.Context(), staleEvents, time.Now(), staleStop, 1)
-	if !monitor.IsRunning() {
+	if !monitor.isRunning() {
 		t.Fatal("stale event processor stopped the current monitor run")
-	}
-	if stats := monitor.GetStats(); stats.TotalEvents != 0 {
-		t.Fatalf("stale event processor changed current statistics: %+v", stats)
 	}
 	select {
 	case event := <-currentEvents:
@@ -604,23 +601,29 @@ func TestMonitorStaleEventProcessorCannotStopNewRun(t *testing.T) {
 	}
 }
 
+func (m *Monitor) isRunning() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.running
+}
+
 func TestMonitorIsRunning(t *testing.T) {
 	monitor := NewMonitor(&testReader{})
-	if monitor.IsRunning() {
+	if monitor.isRunning() {
 		t.Fatal("new monitor should not be running")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	if err := monitor.Start(ctx); err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
-	if !monitor.IsRunning() {
+	if !monitor.isRunning() {
 		t.Fatal("started monitor should be running")
 	}
 	cancel()
 	if err := monitor.Stop(); err != nil {
 		t.Fatalf("Stop() error = %v", err)
 	}
-	if monitor.IsRunning() {
+	if monitor.isRunning() {
 		t.Fatal("stopped monitor should not be running")
 	}
 }
@@ -644,10 +647,10 @@ func TestMonitorContextCancellationStopsRunAndAllowsRestart(t *testing.T) {
 		t.Fatal("subscriber was not closed after monitor context cancellation")
 	}
 	deadline := time.Now().Add(time.Second)
-	for monitor.IsRunning() && time.Now().Before(deadline) {
+	for monitor.isRunning() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if monitor.IsRunning() {
+	if monitor.isRunning() {
 		t.Fatal("monitor remained running after context cancellation")
 	}
 
@@ -659,15 +662,15 @@ func TestMonitorContextCancellationStopsRunAndAllowsRestart(t *testing.T) {
 	if err := monitor.Start(restartCtx); err != nil {
 		t.Fatalf("restart Start() error = %v", err)
 	}
-	if !monitor.IsRunning() {
+	if !monitor.isRunning() {
 		t.Fatal("monitor did not restart after context cancellation")
 	}
 	restartCancel()
 	deadline = time.Now().Add(time.Second)
-	for monitor.IsRunning() && time.Now().Before(deadline) {
+	for monitor.isRunning() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if monitor.IsRunning() {
+	if monitor.isRunning() {
 		t.Fatal("restarted monitor remained running after context cancellation")
 	}
 }
@@ -747,7 +750,7 @@ func TestMonitorSubscription(t *testing.T) {
 	}
 
 	// Subscribe after starting (monitor is now running)
-	eventCh := monitor.Subscribe(ctx)
+	eventCh := monitor.SubscribeWithDrops(ctx, false, nil)
 
 	// Collect events
 	received := make([]FlowEvent, 0)
@@ -771,12 +774,6 @@ loop:
 	// Verify we received events
 	if len(received) == 0 {
 		t.Error("Expected to receive events, got none")
-	}
-
-	// Check stats
-	stats := monitor.GetStats()
-	if stats.TotalEvents == 0 {
-		t.Error("Expected TotalEvents > 0")
 	}
 }
 
@@ -820,7 +817,7 @@ func (r *delayedReader) Available() bool {
 	return true
 }
 
-func TestMonitorStats(t *testing.T) {
+func TestMonitorDeliversActionsAndDirections(t *testing.T) {
 	reader := &testReader{events: []RawFlowEvent{
 		{Protocol: ProtocolTCP, Direction: DirectionEgress, Action: ActionAllowed},
 		{Protocol: ProtocolTCP, Direction: DirectionEgress, Action: ActionBlocked},
@@ -834,40 +831,21 @@ func TestMonitorStats(t *testing.T) {
 		_ = monitor.Stop()
 	}()
 
-	_ = monitor.Start(ctx)
-
-	// Subscribe and drain events
-	eventCh := monitor.Subscribe(ctx)
-	count := 0
-	timeout := time.After(1 * time.Second)
-loop:
-	for {
+	events := monitor.SubscribeBeforeStart(ctx)
+	if err := monitor.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []struct{ action, direction string }{
+		{"allowed", "egress"}, {"blocked", "egress"}, {"allowed", "ingress"},
+	} {
 		select {
-		case _, ok := <-eventCh:
-			if !ok {
-				break loop
+		case got, ok := <-events:
+			if !ok || got.Action != want.action || got.Direction != want.direction {
+				t.Fatalf("event %d = %+v (open=%t), want %+v", i, got, ok, want)
 			}
-			count++
-			if count >= 3 {
-				break loop
-			}
-		case <-timeout:
-			break loop
+		case <-ctx.Done():
+			t.Fatalf("waiting for event %d: %v", i, ctx.Err())
 		}
-	}
-
-	stats := monitor.GetStats()
-	if stats.AllowedEvents != 2 {
-		t.Errorf("AllowedEvents = %d, want 2", stats.AllowedEvents)
-	}
-	if stats.BlockedEvents != 1 {
-		t.Errorf("BlockedEvents = %d, want 1", stats.BlockedEvents)
-	}
-	if stats.EgressEvents != 2 {
-		t.Errorf("EgressEvents = %d, want 2", stats.EgressEvents)
-	}
-	if stats.IngressEvents != 1 {
-		t.Errorf("IngressEvents = %d, want 1", stats.IngressEvents)
 	}
 }
 
@@ -928,8 +906,8 @@ func TestMonitor_SubscriberLifecycle_NoPanic(t *testing.T) {
 	// Create multiple subscribers
 	subCtx1, subCancel1 := context.WithCancel(ctx)
 	subCtx2, subCancel2 := context.WithCancel(ctx)
-	ch1 := monitor.Subscribe(subCtx1)
-	ch2 := monitor.Subscribe(subCtx2)
+	ch1 := monitor.SubscribeWithDrops(subCtx1, false, nil)
+	ch2 := monitor.SubscribeWithDrops(subCtx2, false, nil)
 	_ = ch1
 	_ = ch2
 
@@ -980,7 +958,7 @@ func TestMonitor_SubscribeAfterStop(t *testing.T) {
 	_ = monitor.Stop()
 
 	// Subscribing after stop should return a closed channel
-	ch := monitor.Subscribe(ctx)
+	ch := monitor.SubscribeWithDrops(ctx, false, nil)
 	select {
 	case _, ok := <-ch:
 		if ok {
@@ -1012,7 +990,7 @@ func TestMonitor_ConcurrentSubscribeUnsubscribe(t *testing.T) {
 		go func(n int) {
 			defer wg.Done()
 			subCtx, subCancel := context.WithTimeout(ctx, time.Duration(50+n*10)*time.Millisecond)
-			ch := monitor.Subscribe(subCtx)
+			ch := monitor.SubscribeWithDrops(subCtx, false, nil)
 			for range ch {
 			}
 			subCancel()
