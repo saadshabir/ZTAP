@@ -74,7 +74,6 @@ func newAgentCmd() *cobra.Command {
 			defer stop()
 			return runNativeKubernetesAgent(ctx, clientset, NativeAgentOptions{
 				NodeName:              nodeName,
-				Kubeconfig:            kubeconfig,
 				CgroupRoot:            cgroupRoot,
 				BPFFSRoot:             bpffsRoot,
 				RunDir:                runDir,
