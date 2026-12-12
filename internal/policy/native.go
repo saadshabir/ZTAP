@@ -121,20 +121,6 @@ type NativeNetworkPolicy struct {
 	FieldPrefix    string
 }
 
-// EffectivePolicyTypes applies the Kubernetes NetworkPolicy defaulting rules
-// used by the streamlined compiler. Ingress is selected when policyTypes is
-// omitted; Egress is additionally selected when egress rules are present.
-func (p NativeNetworkPolicy) EffectivePolicyTypes() []string {
-	if p.Spec == nil || p.Spec.PolicyTypes == nil {
-		if p.Spec != nil && len(p.Spec.Egress) > 0 {
-			return []string{"Ingress", "Egress"}
-		}
-		return []string{"Ingress"}
-	}
-	result := append([]string(nil), (*p.Spec.PolicyTypes)...)
-	return result
-}
-
 // NativeValidationError describes invalid or unsupported policy content. It
 // intentionally carries a stable field path and source location so the CLI
 // can report actionable errors without printing the source document.

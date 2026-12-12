@@ -62,8 +62,8 @@ func TestLoadNativePoliciesFromBytes(t *testing.T) {
 	if got.Spec.Egress[0].Ports[0].Protocol != "UDP" || got.Spec.Egress[0].Ports[0].Port != 53 {
 		t.Fatalf("egress port = %#v, want UDP/53", got.Spec.Egress[0].Ports[0])
 	}
-	if got.EffectivePolicyTypes() == nil || strings.Join(got.EffectivePolicyTypes(), ",") != "Ingress,Egress" {
-		t.Fatalf("effective policy types = %v", got.EffectivePolicyTypes())
+	if directions := nativePolicyDirections(&got); directions != allDirections {
+		t.Fatalf("policy directions = %v, want ingress and egress", directions)
 	}
 }
 
@@ -144,17 +144,17 @@ spec:
 	if len(policies) != 3 {
 		t.Fatalf("got %d policies, want 3", len(policies))
 	}
-	if got := strings.Join(policies[0].EffectivePolicyTypes(), ","); got != "Ingress" {
-		t.Fatalf("default policy types for ingress-only policy = %q, want Ingress", got)
+	if got := nativePolicyDirections(&policies[0]); got != DirectionIngress {
+		t.Fatalf("policy 0 directions = %v, want DirectionIngress", got)
 	}
-	if got := strings.Join(policies[1].EffectivePolicyTypes(), ","); got != "Ingress,Egress" {
-		t.Fatalf("default policy types for egress policy = %q, want Ingress,Egress", got)
+	if got := nativePolicyDirections(&policies[1]); got != allDirections {
+		t.Fatalf("policy 1 directions = %v, want allDirections", got)
 	}
 	if policies[0].FieldPrefix != "items[0]." || policies[0].SourceDocument != 1 {
 		t.Fatalf("list source context = %q/document %d", policies[0].FieldPrefix, policies[0].SourceDocument)
 	}
-	if got := strings.Join(policies[2].EffectivePolicyTypes(), ","); got != "Egress" {
-		t.Fatalf("explicit policy types = %q, want Egress", got)
+	if got := nativePolicyDirections(&policies[2]); got != DirectionEgress {
+		t.Fatalf("policy 2 directions = %v, want DirectionEgress", got)
 	}
 }
 
