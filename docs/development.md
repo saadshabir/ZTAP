@@ -1,5 +1,8 @@
 # Development
 
+Use the [architecture contract](architecture.md) to compare changes in ownership,
+reconciliation, publication and recovery against the Phase 0 baseline.
+
 ## Prerequisites
 
 Go `1.26.11` or a compatible newer toolchain with current security patches is

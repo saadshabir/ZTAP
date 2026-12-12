@@ -235,7 +235,7 @@ func TestPhase5AgentActivation(t *testing.T) {
 		ActivationMS:  phase5AgentDurationsMilliseconds(samples),
 		ActivationP95: float64(p95) / float64(time.Millisecond),
 		BudgetMS:      3000,
-		Scope:         "fake Kubernetes informer cache, exact containerd systemd cgroup resolution, native compilation, and real engine apply",
+		Scope:         "fake-client agent startup through observed activation and shutdown, including 100 ms metrics polling and real engine apply without the inherited guard",
 	}
 	if p95 > 3*time.Second {
 		t.Fatalf("initial agent activation p95 = %s, want <= 3s", p95)
@@ -376,7 +376,7 @@ func TestPhase5AgentEventActivation(t *testing.T) {
 		EventMS:       phase5AgentDurationsMilliseconds(samples),
 		EventP95:      float64(p95) / float64(time.Millisecond),
 		BudgetMS:      3000,
-		Scope:         "synchronized fake Kubernetes informer event, fixed debounce, native compilation, and real engine apply",
+		Scope:         "fake-client policy update through observed active epoch, including debounce and 100 ms metrics polling without the inherited guard",
 	}
 	if p95 > 3*time.Second {
 		t.Fatalf("synchronized informer event activation p95 = %s, want <= 3s", p95)
@@ -462,7 +462,7 @@ func TestPhase5AgentPodStartClassification(t *testing.T) {
 		InitialClassifications: initialClassifications,
 		PodStartMS:             phase5AgentDurationsMilliseconds(samples),
 		PodStartP95:            float64(p95) / float64(time.Millisecond),
-		Scope:                  "new running Pod added to a synchronized fake informer cache with a pre-created exact containerd systemd cgroup; excludes API-server and container-runtime startup",
+		Scope:                  "fake-client Running Pod creation with pre-created cgroup through observed classification and active metrics, including 100 ms polling without the inherited guard",
 	}
 	writePhase5AgentPodStartEvidence(t, evidence)
 }

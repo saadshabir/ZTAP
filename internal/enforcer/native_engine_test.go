@@ -139,3 +139,28 @@ func nativeDefaultDenyPolicy() policy.NativeNetworkPolicy {
 		},
 	}
 }
+
+func TestReconcileNativePolicySnapshotPartialResolutionBySelection(t *testing.T) {
+	input := policy.ResolutionInput{
+		NodeIPs:    []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+		Namespaces: []policy.ResolvedNamespace{{Name: "default"}},
+		Pods: []policy.ResolvedPod{
+			{Name: "api", Local: true, Labels: map[string]string{"app": "api"}, CgroupIDs: []uint64{42}},
+			{Name: "worker", Local: true, CgroupIDs: []uint64{30}, CgroupResolutionFailure: policy.CgroupResolutionFailureNotFound},
+		},
+	}
+	engine := &recordingNativeEngine{}
+	policies := []policy.NativeNetworkPolicy{nativeDefaultDenyPolicy()}
+	if _, err := ReconcileNativePolicySnapshot(t.Context(), engine, policies, input); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(engine.applied.ClassifiedCgroups, []uint64{30, 42}) || len(engine.applied.Subjects) != 1 || engine.applied.Subjects[0].CgroupID != 42 {
+		t.Fatalf("unselected worker should contribute only its resolved classification: %+v", engine.applied)
+	}
+	input.Pods[1].Labels = map[string]string{"app": "api"}
+	_, err := ReconcileNativePolicySnapshot(t.Context(), engine, policies, input)
+	var resolution policy.ResolutionError
+	if !errors.As(err, &resolution) || engine.applyCalls != 1 {
+		t.Fatalf("selected partial worker: err = %v, total applies = %d", err, engine.applyCalls)
+	}
+}
