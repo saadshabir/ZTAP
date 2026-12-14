@@ -6,7 +6,6 @@ package agent
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,14 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/saadshabir/ZTAP/internal/measurement"
 	"github.com/saadshabir/ZTAP/internal/node"
-	"github.com/saadshabir/ZTAP/internal/restartproof"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,147 +46,6 @@ const (
 	phase5AgentCgroupRoot          = "/sys/fs/cgroup"
 	phase5AgentBPFFSRoot           = "/sys/fs/bpf"
 )
-
-func phase5AgentRunID(t *testing.T) string {
-	t.Helper()
-	runID := strings.TrimSpace(os.Getenv("ZTAP_PHASE5_RUN_ID"))
-	if runID == "" {
-		t.Fatal("ZTAP_PHASE5_RUN_ID is required for Phase 5 evidence")
-	}
-	return runID
-}
-
-type phase5AgentActivationEvidence struct {
-	TimestampUTC  string    `json:"timestamp_utc"`
-	RunID         string    `json:"run_id"`
-	GoVersion     string    `json:"go_version"`
-	GOOS          string    `json:"goos"`
-	GOARCH        string    `json:"goarch"`
-	KernelRelease string    `json:"kernel_release"`
-	CPUs          int       `json:"cpus"`
-	CgroupRoot    string    `json:"cgroup_root"`
-	BPFFSRoot     string    `json:"bpffs_root"`
-	Subjects      int       `json:"subjects"`
-	Policies      int       `json:"policies"`
-	Rules         int       `json:"rules"`
-	ActivationMS  []float64 `json:"activation_samples_ms"`
-	ActivationP95 float64   `json:"activation_p95_ms"`
-	BudgetMS      float64   `json:"activation_budget_ms"`
-	Scope         string    `json:"scope"`
-}
-
-type phase5AgentReconciliationEvidence struct {
-	TimestampUTC  string    `json:"timestamp_utc"`
-	RunID         string    `json:"run_id"`
-	GoVersion     string    `json:"go_version"`
-	GOOS          string    `json:"goos"`
-	GOARCH        string    `json:"goarch"`
-	KernelRelease string    `json:"kernel_release"`
-	CPUs          int       `json:"cpus"`
-	Subjects      int       `json:"subjects"`
-	Policies      int       `json:"policies"`
-	Rules         int       `json:"rules"`
-	Samples       int       `json:"samples"`
-	ReconcileMS   []float64 `json:"reconcile_samples_ms"`
-	ReconcileP95  float64   `json:"reconcile_p95_ms"`
-	BudgetMS      float64   `json:"reconcile_budget_ms"`
-	Scope         string    `json:"scope"`
-}
-
-type phase5AgentEventEvidence struct {
-	TimestampUTC  string    `json:"timestamp_utc"`
-	RunID         string    `json:"run_id"`
-	GoVersion     string    `json:"go_version"`
-	GOOS          string    `json:"goos"`
-	GOARCH        string    `json:"goarch"`
-	KernelRelease string    `json:"kernel_release"`
-	CPUs          int       `json:"cpus"`
-	Subjects      int       `json:"subjects"`
-	Policies      int       `json:"policies"`
-	Rules         int       `json:"rules"`
-	EventMS       []float64 `json:"event_samples_ms"`
-	EventP95      float64   `json:"event_p95_ms"`
-	BudgetMS      float64   `json:"event_budget_ms"`
-	Scope         string    `json:"scope"`
-}
-
-type phase5AgentPodStartEvidence struct {
-	TimestampUTC           string    `json:"timestamp_utc"`
-	RunID                  string    `json:"run_id"`
-	GoVersion              string    `json:"go_version"`
-	GOOS                   string    `json:"goos"`
-	GOARCH                 string    `json:"goarch"`
-	KernelRelease          string    `json:"kernel_release"`
-	CPUs                   int       `json:"cpus"`
-	Subjects               int       `json:"subjects"`
-	Policies               int       `json:"policies"`
-	Rules                  int       `json:"rules"`
-	Samples                int       `json:"samples"`
-	InitialClassifications int       `json:"initial_classifications"`
-	PodStartMS             []float64 `json:"pod_start_classification_samples_ms"`
-	PodStartP95            float64   `json:"pod_start_classification_p95_ms"`
-	Scope                  string    `json:"scope"`
-}
-
-type phase5AgentRestartEvidence struct {
-	SchemaVersion int                   `json:"schema_version"`
-	Continuity    []restartproof.Sample `json:"continuity_samples"`
-	TimestampUTC  string                `json:"timestamp_utc"`
-	RunID         string                `json:"run_id"`
-	GoVersion     string                `json:"go_version"`
-	GOOS          string                `json:"goos"`
-	GOARCH        string                `json:"goarch"`
-	KernelRelease string                `json:"kernel_release"`
-	CPUs          int                   `json:"cpus"`
-	Subjects      int                   `json:"subjects"`
-	Policies      int                   `json:"policies"`
-	Rules         int                   `json:"rules"`
-	RestartMS     []float64             `json:"restart_samples_ms,omitempty"`
-	RestartP95    float64               `json:"restart_p95_ms,omitempty"`
-	Scope         string                `json:"scope"`
-}
-
-type phase5AgentCrashEvidence struct {
-	SchemaVersion int                   `json:"schema_version"`
-	Continuity    []restartproof.Sample `json:"continuity_samples"`
-	TimestampUTC  string                `json:"timestamp_utc"`
-	RunID         string                `json:"run_id"`
-	GoVersion     string                `json:"go_version"`
-	GOOS          string                `json:"goos"`
-	GOARCH        string                `json:"goarch"`
-	KernelRelease string                `json:"kernel_release"`
-	CPUs          int                   `json:"cpus"`
-	Subjects      int                   `json:"subjects"`
-	Policies      int                   `json:"policies"`
-	Rules         int                   `json:"rules"`
-	Samples       int                   `json:"samples"`
-	CrashGapMS    []float64             `json:"crash_fail_open_samples_ms,omitempty"`
-	CrashGapP95   float64               `json:"crash_fail_open_p95_ms,omitempty"`
-	Scope         string                `json:"scope"`
-}
-
-type phase5AgentResourceEvidence struct {
-	TimestampUTC   string    `json:"timestamp_utc"`
-	RunID          string    `json:"run_id"`
-	GoVersion      string    `json:"go_version"`
-	GOOS           string    `json:"goos"`
-	GOARCH         string    `json:"goarch"`
-	KernelRelease  string    `json:"kernel_release"`
-	CPUs           int       `json:"cpus"`
-	Subjects       int       `json:"subjects"`
-	Policies       int       `json:"policies"`
-	Rules          int       `json:"rules"`
-	Samples        int       `json:"samples"`
-	QuietSeconds   int       `json:"quiet_seconds"`
-	ClockTicks     int64     `json:"process_clock_ticks_per_second"`
-	CPUCoreSamples []float64 `json:"cpu_core_samples"`
-	RSSMiBSamples  []float64 `json:"rss_mib_samples"`
-	MaxCPUCore     float64   `json:"max_cpu_cores"`
-	MaxRSSMiB      float64   `json:"max_rss_mib"`
-	CPUBudgetCores float64   `json:"cpu_budget_cores"`
-	RSSBudgetMiB   float64   `json:"rss_budget_mib"`
-	Scope          string    `json:"scope"`
-}
 
 type phase5AgentFixture struct {
 	Objects []k8sruntime.Object
@@ -219,28 +76,21 @@ func TestPhase5AgentActivation(t *testing.T) {
 	sorted := append([]time.Duration(nil), samples...)
 	sortPhase5Durations(sorted)
 	p95 := sorted[len(sorted)-1]
-	evidence := phase5AgentActivationEvidence{
-		TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:         phase5AgentRunID(t),
-		GoVersion:     runtime.Version(),
-		GOOS:          runtime.GOOS,
-		GOARCH:        runtime.GOARCH,
+	evidence := measurement.ActivationEvidence{
+		Metadata:      measurement.Capture(t, "agent-startup", "reference-v1", phase5AgentSubjects, phase5AgentPolicies, phase5AgentRules),
 		KernelRelease: phase5AgentKernelRelease(t),
-		CPUs:          runtime.NumCPU(),
-		CgroupRoot:    phase5AgentCgroupRoot,
-		BPFFSRoot:     phase5AgentBPFFSRoot,
-		Subjects:      phase5AgentSubjects,
-		Policies:      phase5AgentPolicies,
-		Rules:         phase5AgentRules,
+
+		CgroupRoot: phase5AgentCgroupRoot,
+		BPFFSRoot:  phase5AgentBPFFSRoot,
+
 		ActivationMS:  phase5AgentDurationsMilliseconds(samples),
 		ActivationP95: float64(p95) / float64(time.Millisecond),
 		BudgetMS:      3000,
-		Scope:         "fake-client agent startup through observed activation and shutdown, including 100 ms metrics polling and real engine apply without the inherited guard",
 	}
 	if p95 > 3*time.Second {
 		t.Fatalf("initial agent activation p95 = %s, want <= 3s", p95)
 	}
-	writePhase5AgentEvidence(t, evidence)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_AGENT_OUTPUT", evidence)
 }
 
 // TestPhase5AgentReconciliation measures the actual native agent
@@ -288,27 +138,19 @@ func TestPhase5AgentReconciliation(t *testing.T) {
 	sorted := append([]time.Duration(nil), samples...)
 	sortPhase5Durations(sorted)
 	p95 := sorted[len(sorted)-1]
-	evidence := phase5AgentReconciliationEvidence{
-		TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:         phase5AgentRunID(t),
-		GoVersion:     runtime.Version(),
-		GOOS:          runtime.GOOS,
-		GOARCH:        runtime.GOARCH,
+	evidence := measurement.ReconciliationEvidence{
+		Metadata:      measurement.Capture(t, "synchronized-reconcile", "reference-v1", phase5AgentSubjects, phase5AgentPolicies, phase5AgentRules),
 		KernelRelease: phase5AgentKernelRelease(t),
-		CPUs:          runtime.NumCPU(),
-		Subjects:      phase5AgentSubjects,
-		Policies:      phase5AgentPolicies,
-		Rules:         phase5AgentRules,
-		Samples:       phase5AgentReconcileSamples,
-		ReconcileMS:   phase5AgentDurationsMilliseconds(samples),
-		ReconcileP95:  float64(p95) / float64(time.Millisecond),
-		BudgetMS:      2000,
-		Scope:         "actual native agent compile-and-apply reconciliation after synchronized fake informer cache sync; excludes Kubernetes list latency and fixed dirty-event debounce",
+
+		Samples:      phase5AgentReconcileSamples,
+		ReconcileMS:  phase5AgentDurationsMilliseconds(samples),
+		ReconcileP95: float64(p95) / float64(time.Millisecond),
+		BudgetMS:     2000,
 	}
 	if p95 > 2*time.Second {
 		t.Fatalf("native agent reconciliation p95 = %s, want <= 2s", p95)
 	}
-	writePhase5AgentReconciliationEvidence(t, evidence)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_AGENT_RECONCILE_OUTPUT", evidence)
 }
 
 // TestPhase5AgentEventActivation measures the time from a relevant cached
@@ -362,26 +204,18 @@ func TestPhase5AgentEventActivation(t *testing.T) {
 	sorted := append([]time.Duration(nil), samples...)
 	sortPhase5Durations(sorted)
 	p95 := sorted[len(sorted)-1]
-	evidence := phase5AgentEventEvidence{
-		TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:         phase5AgentRunID(t),
-		GoVersion:     runtime.Version(),
-		GOOS:          runtime.GOOS,
-		GOARCH:        runtime.GOARCH,
+	evidence := measurement.EventEvidence{
+		Metadata:      measurement.Capture(t, "policy-event", "reference-v1", phase5AgentSubjects, phase5AgentPolicies, phase5AgentRules),
 		KernelRelease: phase5AgentKernelRelease(t),
-		CPUs:          runtime.NumCPU(),
-		Subjects:      phase5AgentSubjects,
-		Policies:      phase5AgentPolicies,
-		Rules:         phase5AgentRules,
-		EventMS:       phase5AgentDurationsMilliseconds(samples),
-		EventP95:      float64(p95) / float64(time.Millisecond),
-		BudgetMS:      3000,
-		Scope:         "fake-client policy update through observed active epoch, including debounce and 100 ms metrics polling without the inherited guard",
+
+		EventMS:  phase5AgentDurationsMilliseconds(samples),
+		EventP95: float64(p95) / float64(time.Millisecond),
+		BudgetMS: 3000,
 	}
 	if p95 > 3*time.Second {
 		t.Fatalf("synchronized informer event activation p95 = %s, want <= 3s", p95)
 	}
-	writePhase5AgentEventEvidence(t, evidence)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_AGENT_EVENT_OUTPUT", evidence)
 }
 
 // TestPhase5AgentPodStartClassification measures the delay from a newly
@@ -447,24 +281,16 @@ func TestPhase5AgentPodStartClassification(t *testing.T) {
 	sorted := append([]time.Duration(nil), samples...)
 	sortPhase5Durations(sorted)
 	p95 := sorted[len(sorted)-1]
-	evidence := phase5AgentPodStartEvidence{
-		TimestampUTC:           time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:                  phase5AgentRunID(t),
-		GoVersion:              runtime.Version(),
-		GOOS:                   runtime.GOOS,
-		GOARCH:                 runtime.GOARCH,
-		KernelRelease:          phase5AgentKernelRelease(t),
-		CPUs:                   runtime.NumCPU(),
-		Subjects:               phase5AgentSubjects,
-		Policies:               phase5AgentPolicies,
-		Rules:                  phase5AgentRules,
+	evidence := measurement.PodStartEvidence{
+		Metadata:      measurement.Capture(t, "pod-classification", "reference-v1", phase5AgentSubjects, phase5AgentPolicies, phase5AgentRules),
+		KernelRelease: phase5AgentKernelRelease(t),
+
 		Samples:                phase5AgentPodStartSamples,
 		InitialClassifications: initialClassifications,
-		PodStartMS:             phase5AgentDurationsMilliseconds(samples),
+		PodStart:               phase5AgentDurationsMilliseconds(samples),
 		PodStartP95:            float64(p95) / float64(time.Millisecond),
-		Scope:                  "fake-client Running Pod creation with pre-created cgroup through observed classification and active metrics, including 100 ms polling without the inherited guard",
 	}
-	writePhase5AgentPodStartEvidence(t, evidence)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_AGENT_POD_START_OUTPUT", evidence)
 }
 
 // TestPhase5AgentResourceUsage samples a dedicated helper process after the
@@ -497,17 +323,10 @@ func TestPhase5AgentResourceUsage(t *testing.T) {
 			maxRSS = rssSamples[index]
 		}
 	}
-	evidence := phase5AgentResourceEvidence{
-		TimestampUTC:   time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:          phase5AgentRunID(t),
-		GoVersion:      runtime.Version(),
-		GOOS:           runtime.GOOS,
-		GOARCH:         runtime.GOARCH,
-		KernelRelease:  phase5AgentKernelRelease(t),
-		CPUs:           runtime.NumCPU(),
-		Subjects:       phase5AgentSubjects,
-		Policies:       phase5AgentPolicies,
-		Rules:          phase5AgentRules,
+	evidence := measurement.ResourceEvidence{
+		Metadata:      measurement.Capture(t, "quiet-agent", "reference-v1", phase5AgentSubjects, phase5AgentPolicies, phase5AgentRules),
+		KernelRelease: phase5AgentKernelRelease(t),
+
 		Samples:        phase5AgentResourceSamples,
 		QuietSeconds:   phase5AgentResourceQuietSeconds,
 		ClockTicks:     clockTicks,
@@ -517,7 +336,6 @@ func TestPhase5AgentResourceUsage(t *testing.T) {
 		MaxRSSMiB:      maxRSS,
 		CPUBudgetCores: 0.10,
 		RSSBudgetMiB:   200,
-		Scope:          "dedicated helper process running the native agent with a fake Kubernetes client and the 250-Pod/25-policy/2,500-rule fixture; kernel-map memory is excluded",
 	}
 	if maxCPU > evidence.CPUBudgetCores {
 		t.Fatalf("quiet agent CPU = %.3f cores, want <= %.2f", maxCPU, evidence.CPUBudgetCores)
@@ -525,7 +343,7 @@ func TestPhase5AgentResourceUsage(t *testing.T) {
 	if maxRSS > evidence.RSSBudgetMiB {
 		t.Fatalf("quiet agent RSS = %.1f MiB, want <= %.0f MiB", maxRSS, evidence.RSSBudgetMiB)
 	}
-	writePhase5AgentResourceEvidence(t, evidence)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_AGENT_RESOURCE_OUTPUT", evidence)
 }
 
 const phase5AgentResourceQuietSeconds = 5
@@ -1352,109 +1170,4 @@ func phase5AgentDurationsMilliseconds(values []time.Duration) []float64 {
 		result[i] = float64(value) / float64(time.Millisecond)
 	}
 	return result
-}
-
-func writePhase5AgentEvidence(t *testing.T, evidence phase5AgentActivationEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode agent performance evidence: %v", err)
-	}
-	t.Logf("agent activation evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_AGENT_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote agent performance evidence to %s", output)
-}
-
-func writePhase5AgentReconciliationEvidence(t *testing.T, evidence phase5AgentReconciliationEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode agent reconciliation evidence: %v", err)
-	}
-	t.Logf("agent reconciliation evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_AGENT_RECONCILE_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote agent reconciliation evidence to %s", output)
-}
-
-func writePhase5AgentEventEvidence(t *testing.T, evidence phase5AgentEventEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode agent event performance evidence: %v", err)
-	}
-	t.Logf("agent event activation evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_AGENT_EVENT_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote agent event performance evidence to %s", output)
-}
-
-func writePhase5AgentPodStartEvidence(t *testing.T, evidence phase5AgentPodStartEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode agent Pod-start evidence: %v", err)
-	}
-	t.Logf("agent Pod-start classification evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_AGENT_POD_START_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote agent Pod-start evidence to %s", output)
-}
-
-func writePhase5AgentRestartEvidence(t *testing.T, evidence phase5AgentRestartEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode agent restart performance evidence: %v", err)
-	}
-	t.Logf("agent restart continuity evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_AGENT_RESTART_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote agent restart performance evidence to %s", output)
-}
-
-func writePhase5AgentCrashEvidence(t *testing.T, evidence phase5AgentCrashEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode agent crash evidence: %v", err)
-	}
-	t.Logf("agent crash continuity evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_AGENT_CRASH_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote agent crash evidence to %s", output)
-}
-
-func writePhase5AgentResourceEvidence(t *testing.T, evidence phase5AgentResourceEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode agent resource evidence: %v", err)
-	}
-	t.Logf("agent resource evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_AGENT_RESOURCE_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote agent resource evidence to %s", output)
 }

@@ -97,12 +97,28 @@ docker exec "$kind_node" sh -c 'kill "$(cat /run/ztap/restart-proof-lock.pid)"; 
 lock_held=0
 rollout_started_ns="$(date +%s%N)"
 if [ -n "${ZTAP_COMPATIBLE_ROLLBACK_IMAGE:-}" ]; then
+  # Check the executable in each Ready Pod, including the return to HEAD.
+  running_revision() {
+    local pod
+    pod="$(kubectl -n ztap-system get pods -l app=ztap-agent -o json | jq -er --arg node "$smoke_client_node" '
+      [.items[] | select(.metadata.deletionTimestamp == null and .spec.nodeName == $node)
+       | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))]
+      | if length == 1 then .[0].metadata.name else error("ambiguous ready agent") end')"
+    kubectl -n ztap-system exec "$pod" -- /ztap version | tr ' ' '\n' | sed -n 's/^commit=//p'
+  }
+  test "$ZTAP_PREVIOUS_COMMIT" != "$GITHUB_SHA"
   kubectl -n ztap-system set image daemonset/ztap-agent "agent=$ZTAP_COMPATIBLE_ROLLBACK_IMAGE" >/dev/null
   kubectl -n ztap-system rollout status daemonset/ztap-agent --timeout=180s >/dev/null
+  previous="$(running_revision)"
+  test "$previous" = "$ZTAP_PREVIOUS_COMMIT"
   kubectl -n ztap-system set image daemonset/ztap-agent "agent=$original_image" >/dev/null
   kubectl -n ztap-system rollout status daemonset/ztap-agent --timeout=180s >/dev/null
+  current="$(running_revision)"
+  test "$current" = "$GITHUB_SHA"
   jq -n --arg original "$original_image" --arg compatible "$ZTAP_COMPATIBLE_ROLLBACK_IMAGE" \
-    '{schema_version:2,original_image:$original,compatible_image:$compatible,rollback_completed:true}' > rolling-compatible-upgrade.json
+    --arg previous "$previous" --arg current "$current" \
+    '{schema_version:3,original_image:$original,compatible_image:$compatible,rollback_completed:true,
+      previous_commit:$previous,current_commit:$current}' > rolling-compatible-upgrade.json
 else
   kubectl -n ztap-system rollout restart daemonset/ztap-agent >/dev/null
   kubectl -n ztap-system rollout status daemonset/ztap-agent --timeout=180s >/dev/null

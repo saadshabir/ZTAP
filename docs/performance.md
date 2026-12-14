@@ -326,10 +326,15 @@ histogram sample, excluding the external poll, startup and shutdown. Pinned
 state can survive agent shutdown between samples. These fixtures omit the
 inherited guard. Use the separate guard tests for continuity evidence.
 
-Scope strings for direct apply, activation, events and Pod start were
-corrected after the [architecture baseline](architecture.md). Verify older
-artifacts with their producing revision's verifier. The strict verifier
-checks the exact strings, and historical samples have been left intact.
+The guarded comparison uses the same 250 subjects and 2,500 rules under
+one synthetic workload parent. Each of three pairs starts with a fresh pin
+directory. Both timers start before opening the persistent engine and end
+when apply returns. Cold installation includes guard and subject attachment
+and the first commit. Recovery reopens the same pins and requires an unchanged
+result at the original epoch. The separate `guarded_identical_apply_ms` timer
+covers a second apply on the open engine before close. Fixture creation, identity collection, engine
+close, API synchronization and process startup are outside both timers.
+These samples have no latency gate. They do not measure a cluster outage.
 
 Use a disposable Linux host with cgroup v2, mounted bpffs, and the privileges
 required by [the integration suite](development.md#test-layers). Pin the
@@ -338,7 +343,8 @@ measurement process to CPUs `0,1`, as the hosted performance job does:
 ```sh
 sudo --preserve-env=PATH,GOFLAGS,GOMODCACHE,GOCACHE \
   taskset --cpu-list 0,1 make performance
-make verify-performance PHASE5_EVIDENCE_DIR=dist
+make verify-performance PHASE5_EVIDENCE_DIR=dist PHASE5_REQUIRE_CURRENT=1 \
+  PHASE5_EXPECTED_COMMIT="$(git rev-parse HEAD)"
 ```
 
 The target sets `GOMAXPROCS=2`, assigns one run ID to both test processes,
@@ -360,20 +366,44 @@ combined bundle. This dispatch is separate from the required merge checks.
 
 ## Evidence contract
 
-The harness retains these files under `dist/`:
+The [shared records](../internal/measurement/records.go) include a version 1
+`measurement` header with source revision, fixture and mode. Use a clean
+checkout for published measurements. The revision identifies the base
+commit and cannot reproduce uncommitted changes. The verifier independently
+checks each mode against its filename, fixture dimensions and sample rules.
+`reference-v1` is the 250/25/2,500 fixture. `continuity-v1` uses one subject,
+one policy and two directional rules. Restart and crash retain their separate
+version 2 counter schema.
 
-| File | Measurement |
-| --- | --- |
-| `phase5-performance.json` | Engine apply and kernel-map memory snapshots |
-| `phase5-agent.json` | Initial native-agent activation |
-| `phase5-agent-reconcile.json` | Native compile-and-apply reconciliation |
-| `phase5-agent-event.json` | Informer event to active policy epoch |
-| `phase5-agent-pod-start.json` | New Pod classification |
-| `phase5-agent-restart.json` | Version 2 directional continuity through orderly restart |
-| `phase5-agent-crash.json` | Version 2 directional continuity through SIGKILL and delayed API recovery |
-| `phase5-agent-resource.json` | Quiet helper CPU and RSS |
-| `phase5-packet.json` | UDP latency and TCP throughput comparison |
-| `phase5-flow.json` | Delivered, rate-limited, and ring-full accounting |
+The harness writes ten files under `dist/`.
+
+| File | Mode | Measurement |
+| --- | --- | --- |
+| `phase5-performance.json` | `warm-changing-apply` | Warm apply, map snapshots and paired `guarded_cold_install_ms` and `guarded_recovery_ms` samples |
+| `phase5-agent.json` | `agent-startup` | Initial native-agent activation |
+| `phase5-agent-reconcile.json` | `synchronized-reconcile` | Native compile-and-apply reconciliation |
+| `phase5-agent-event.json` | `policy-event` | Informer event to active policy epoch |
+| `phase5-agent-pod-start.json` | `pod-classification` | New Pod classification |
+| `phase5-agent-restart.json` | `sigterm-continuity` | Version 2 directional continuity through orderly restart |
+| `phase5-agent-crash.json` | `sigkill-continuity` | Version 2 directional continuity through SIGKILL and delayed API recovery |
+| `phase5-agent-resource.json` | `quiet-agent` | Quiet helper CPU and RSS |
+| `phase5-packet.json` | `packet-detached-attached` | UDP latency and TCP throughput comparison |
+| `phase5-flow.json` | `flow-accounting` | Delivered, rate-limited, and ring-full accounting |
+
+The packet harness repeats each attached measurement with inherited guards
+after removing the first engine's pins. It keeps the same subjects, ports,
+10,000 UDP round trips and 8 GiB TCP transfer. The `guarded_packet` arrays
+are diagnostic. The existing packet gates still compare detached and
+leaf-only execution.
+
+After flow accounting, `otlp_loopback` replays the first 1,024 delivered
+records three times. It times conversion alone and conversion through local
+OTLP HTTP acknowledgment and shutdown. Each sample requires 1,024 records
+in both the receiver's `received_records` and the exporter's
+`acknowledged_records`. A lost or invalid response fails the sample even
+when the receiver read the entire batch. The timer excludes ring reads,
+Pod identity lookup, network distance and remote storage. Compare the raw
+pairs separately from the sustained decision and loss counters.
 
 The fixed gates are 2 seconds p95 for engine apply and reconciliation,
 3 seconds p95 for activation and informer events, 10 µs for the UDP p99
@@ -391,8 +421,23 @@ uninstall evidence. The verifier rejects missing zero counters, transient early
 connections, mismatched cgroups/epochs, missing outage scenarios, and a missing
 recovered allowed control.
 
-The verifier requires the complete 250-subject/25-policy/2,500-rule fixture,
-the exact artifact set, expected producer scopes, consistent run and
+The kind gate builds the pre-refactor commit `2e244ab054dc03c1251753dc146d503507886330`
+from its Git archive. It rolls back to that agent and forward to the candidate
+while both probes run. Version 3 of `rolling-compatible-upgrade.json` records
+the revisions reported by the running executables. The verifier checks the
+previous revision against the pinned commit above and the candidate against
+the measurement revision. It also requires version 2 rollout metadata,
+directional probes, guard evidence and explicit uninstall evidence.
+
+Use `--current --commit <full-sha>` with `phase5verify` for current evidence.
+Without `--current`, the verifier also recognizes historical bundles using
+exact scope descriptions and older image-only records. Versioned measurements
+still require matching current hosted evidence when hosted directories are
+supplied, even if the verifier infers the revision from the headers. A bundle
+cannot mix the two formats. Partial historical captures remain useful for
+inspection but cannot pass as a complete run.
+
+The verifier requires the exact artifact set, consistent run and
 environment metadata, and the required sample counts. It recomputes percentile,
 packet, resource, map-memory, and flow-accounting summaries from retained
 samples. Unknown or duplicate JSON fields, duplicate environment keys,
@@ -416,8 +461,9 @@ For changes to the producer or verifier contract, review
 [`tools/phase5verify`](../tools/phase5verify),
 [`tools/phase5probe`](../tools/phase5probe), and the integration-tagged
 performance tests in [`internal/enforcer`](../internal/enforcer) and
-[`internal/agent`](../internal/agent). Preserve field names and scope literals
-unless the producer and verifier are updated together.
+[`internal/agent`](../internal/agent). Keep the [record definitions](../internal/measurement)
+and independent verification rules in sync. Preserve historical identifiers
+in the [compatibility checks](../tools/phase5verify/legacy.go).
 
 ## CI acceptance
 
@@ -453,7 +499,7 @@ gh run download "$ztap_measurement_run_id" --repo saadshabir/ZTAP \
   --name hosted-performance-preflight-evidence --dir "$ztap_evidence_dir"
 
 make verify-performance \
-  PHASE5_EVIDENCE_DIR="$ztap_evidence_dir/dist" \
+  PHASE5_REQUIRE_CURRENT=1 PHASE5_EVIDENCE_DIR="$ztap_evidence_dir/dist" \
   PHASE5_EXPECTED_RUN_ID="${ztap_measurement_run_id}-${ztap_commit}" \
   PHASE5_ENVIRONMENT_FILE="$ztap_evidence_dir/performance-preflight-environment.txt" \
   PHASE5_EXPECTED_MIGRATION_RUN_ID="$ztap_migration_run_id" \

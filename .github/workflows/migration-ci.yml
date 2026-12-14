@@ -192,10 +192,10 @@ jobs:
         run: go mod download
 
       - name: Compile Linux integration-tag tests
-        run: go test -run '^$' -timeout=60s -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/...
+        run: go test -run '^$' -timeout=60s -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/...
 
       - name: Vet Linux integration-tag packages
-        run: go vet -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/...
+        run: go vet -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/...
 
   dependency-review:
     name: Dependency Review
@@ -316,7 +316,7 @@ jobs:
             sudo mount -t bpf bpffs /sys/fs/bpf
           fi
           printf 'restart_safe_kernel=%s\n' "$(uname -r)" | tee ebpf-engine-tests.txt
-          sudo --preserve-env=PATH,HOME,GOFLAGS,GOMODCACHE,GOCACHE go test -race -count=1 -tags integration -timeout=10m -v ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... 2>&1 | tee -a ebpf-engine-tests.txt
+          sudo --preserve-env=PATH,HOME,GOFLAGS,GOMODCACHE,GOCACHE go test -race -count=1 -tags integration -timeout=10m -v ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/... 2>&1 | tee -a ebpf-engine-tests.txt
           printf '%s\n' 'restart_safe_persistence_gate=passed' 'inherited_guard_feasibility_gate=passed' 'new_workload_guard_kernel_gate=passed' 'ebpf_engine_runtime_gate=passed' >> ebpf-engine-tests.txt
 
       - name: Upload privileged eBPF evidence
@@ -341,6 +341,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Validate capability-agent evidence output paths
         run: |
@@ -430,10 +431,10 @@ jobs:
         run: |
           make docker VERSION=dev
           kind load docker-image ztap:dev --name ztap
-          # A distinct OCI image with the same compatible binary exercises
-          # capability-only image replacement/rollback. The privileged kernel
-          # gate separately changes actual BPF tags at directional checkpoints.
-          docker build --label org.opencontainers.image.version=restart-compatibility-gate -t ztap:compat-gate - <<< 'FROM ztap:dev'
+          previous=2e244ab054dc03c1251753dc146d503507886330
+          git merge-base --is-ancestor "$previous" HEAD
+          git archive "$previous" | docker build --build-arg ZTAP_COMMIT="$previous" -t ztap:compat-gate -
+          echo "ZTAP_PREVIOUS_COMMIT=$previous" >> "$GITHUB_ENV"
           kind load docker-image ztap:compat-gate --name ztap
 
       - name: Check deployment prerequisites before installing the agent
@@ -466,7 +467,7 @@ jobs:
       - name: Verify explicit enforcement removal
         run: |
           bash .github/scripts/verify-explicit-uninstall.sh
-          go run ./tools/phase5verify -restart-dir=.
+          go run ./tools/phase5verify -restart-dir=. -commit="$GITHUB_SHA"
 
       - name: Capture Kubernetes diagnostics
         if: always()
@@ -905,7 +906,7 @@ jobs:
         run: |
           set -euo pipefail
           make verify-performance \
-            PHASE5_EVIDENCE_DIR=dist \
+            PHASE5_REQUIRE_CURRENT=1 PHASE5_EVIDENCE_DIR=dist \
             PHASE5_EXPECTED_RUN_ID="$PHASE5_RUN_ID" \
             PHASE5_ENVIRONMENT_FILE=performance-preflight-environment.txt \
             PHASE5_EXPECTED_MIGRATION_RUN_ID="$MIGRATION_CI_RUN_ID" \

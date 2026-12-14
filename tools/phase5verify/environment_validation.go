@@ -262,6 +262,9 @@ func verifyEnvironmentMatchesEvidence(environmentPath, directory string) error {
 	if err := readEvidence(filepath.Join(directory, "phase5-performance.json"), &reference); err != nil {
 		return err
 	}
+	if reference.Measurement != nil && reference.Measurement.Revision != values["commit"] {
+		return errors.New("measurement revision differs from environment")
+	}
 	if reference.RunID != values["phase5_run_id"] {
 		return fmt.Errorf("phase5-performance.json run ID %q does not match environment phase5_run_id %q", reference.RunID, values["phase5_run_id"])
 	}

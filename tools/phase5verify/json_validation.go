@@ -102,8 +102,20 @@ func validateRequiredJSONValue(data []byte, typeOfValue reflect.Type, path strin
 				}
 			}
 		}
+		if typeOfValue == reflect.TypeFor[upgradeEvidence]() && string(fields["schema_version"]) == "2" {
+			omittedFields = map[string]bool{"Previous": true, "Current": true}
+			if fields["previous_commit"] != nil || fields["current_commit"] != nil {
+				return errors.New("legacy upgrade contains executable revisions")
+			}
+		}
 		for fieldIndex := 0; fieldIndex < typeOfValue.NumField(); fieldIndex++ {
 			field := typeOfValue.Field(fieldIndex)
+			if field.Anonymous {
+				if err := validateRequiredJSONValue(data, field.Type, path); err != nil {
+					return err
+				}
+				continue
+			}
 			if field.PkgPath != "" || omittedFields[field.Name] {
 				continue
 			}
@@ -112,6 +124,20 @@ func validateRequiredJSONValue(data []byte, typeOfValue reflect.Type, path strin
 				continue
 			}
 			value, ok := fields[name]
+			if _, current := fields["measurement"]; current && !ok && (name == "scope" || name == "kernel_path_scope" || name == "traffic_pattern") {
+				continue
+			}
+			if name == "measurement" && !ok {
+				continue
+			}
+			if name == "guard" || name == "guarded_packet" || name == "otlp_loopback" {
+				if _, current := fields["measurement"]; !current {
+					if ok {
+						return fmt.Errorf("legacy evidence contains %q samples", name)
+					}
+					continue
+				}
+			}
 			if !ok {
 				return fmt.Errorf("%s is missing JSON field %q", path, name)
 			}

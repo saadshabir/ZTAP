@@ -10,6 +10,17 @@ import (
 	"time"
 )
 
+func verifyRestartEvidence(path, revision string) error {
+	values, err := hostedKeyValues(path)
+	if err != nil {
+		return err
+	}
+	if err := validateHostedContinuityRolling(values, path); err != nil {
+		return err
+	}
+	return verifyUpgrade(filepath.Dir(path), revision)
+}
+
 func validateHostedContinuityRolling(values map[string][]string, path string) error {
 	allowed := make(map[string]struct{}, len(hostedRollingEvidenceKeys)+10)
 	for key := range hostedRollingEvidenceKeys {

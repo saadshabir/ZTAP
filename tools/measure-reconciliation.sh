@@ -33,7 +33,8 @@ go test -c -tags=integration -o "$output/agent.test" ./internal/agent
 "$output/agent.test" -test.run '^$' -test.bench '^BenchmarkNativeSnapshotReconciliation$' \
   -test.benchmem -test.count=5 -test.benchtime=1s > "$output/snapshot-bench.txt"
 ZTAP_PHASE5_RUN_ID="$(basename "$output")"
-export ZTAP_PHASE5_PERFORMANCE=1 ZTAP_PHASE5_RUN_ID
+ZTAP_PHASE5_REVISION="$(git rev-parse HEAD)"
+export ZTAP_PHASE5_REVISION ZTAP_PHASE5_PERFORMANCE=1 ZTAP_PHASE5_RUN_ID
 export ZTAP_PHASE5_AGENT_RECONCILE_OUTPUT="$output/phase5-agent-reconcile.json"
 export ZTAP_PHASE5_AGENT_EVENT_OUTPUT="$output/phase5-agent-event.json"
 export ZTAP_PHASE5_AGENT_RESOURCE_OUTPUT="$output/phase5-agent-resource.json"

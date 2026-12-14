@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"path/filepath"
 	"strconv"
@@ -423,15 +424,22 @@ func hostedTimestampResolutionNS(value string) uint64 {
 	return resolution
 }
 
+// Only historical measurement bundles may use the original fail-open timer.
 func validateHostedRollingEvidence(path string) error {
 	values, err := hostedKeyValues(path)
 	if err != nil {
 		return err
 	}
-	if versions, ok := values["schema_version"]; ok {
-		if len(versions) != 1 || versions[0] != "2" {
-			return errors.New("unsupported hosted continuity evidence version")
-		}
+	_, continuity := values["schema_version"]
+	revision, err := readUpgradeRevision(filepath.Dir(path))
+	// The oldest transcripts predate the separate upgrade record.
+	if err != nil && (continuity || !errors.Is(err, fs.ErrNotExist)) {
+		return err
+	}
+	if revision != "" {
+		return errors.New("legacy measurements cannot be combined with versioned executable evidence")
+	}
+	if continuity {
 		return validateHostedContinuityRolling(values, path)
 	}
 
