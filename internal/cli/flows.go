@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -122,17 +123,22 @@ func streamFlows(parent context.Context, filter flow.FlowFilter, output, runDir,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	reader, err := agent.OpenPinnedFlowReader(bpffsRoot)
+	var lost atomic.Uint64
+	reader, err := agent.OpenPinnedFlowReader(bpffsRoot, func(string) { lost.Add(1) })
 	if err != nil {
 		return fmt.Errorf("open live flow stream: %w", err)
 	}
-	monitor, events, err := startStreamingFlowMonitor(ctx, reader)
+	monitor, events, err := startStreamingFlowMonitor(ctx, reader, &lost)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if stopErr := monitor.Stop(); stopErr != nil && returnErr == nil {
 			returnErr = fmt.Errorf("stop live flow stream: %w", stopErr)
+		}
+		// The reader and fan-out have joined. Include unread output on cancellation.
+		if n := lost.Load() + uint64(len(events)); n != 0 {
+			_, _ = fmt.Fprintf(os.Stderr, "ztap flows: discarded %d userspace records\n", n)
 		}
 	}()
 
@@ -201,12 +207,13 @@ func printFilteredFlow(event flow.FlowEvent, filter flow.FlowFilter, output stri
 // startStreamingFlowMonitor transfers the opened reader into the monitor only
 // after startup succeeds. A cancellation or availability failure during the
 // monitor handoff must still release the reader-owned pinned map handles.
-func startStreamingFlowMonitor(ctx context.Context, reader flow.FlowReader) (*flow.Monitor, <-chan flow.FlowEvent, error) {
+func startStreamingFlowMonitor(ctx context.Context, reader flow.FlowReader, lost *atomic.Uint64) (*flow.Monitor, <-chan flow.FlowEvent, error) {
 	if reader == nil {
 		return nil, nil, errors.New("live flow reader is nil")
 	}
 	monitor := flow.NewMonitor(reader)
-	events := monitor.SubscribeBeforeStart(ctx)
+	monitor.SetDiscardObserver(func(n int) { lost.Add(uint64(n)) })
+	events := monitor.SubscribeWithDrops(context.Background(), true, func() { lost.Add(1) })
 	if err := monitor.Start(ctx); err != nil {
 		startErr := fmt.Errorf("start live flow stream: %w", err)
 		// Start can fail before the monitor owns a running reader. Close the

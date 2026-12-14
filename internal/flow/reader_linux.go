@@ -21,7 +21,6 @@ type LinuxReader struct {
 	ringbuf   linuxRingReader
 	flowMap   *ebpf.Map
 	newReader func(*ebpf.Map) (linuxRingReader, error)
-	running   bool
 	stopCh    chan struct{}
 	onDrop    func(string)
 }
@@ -72,9 +71,9 @@ func (r *LinuxReader) Start(ctx context.Context, eventCh chan<- RawFlowEvent) er
 		r.mu.Unlock()
 		return err
 	}
-	if r.running {
+	if r.ringbuf != nil || r.stopCh == nil {
 		r.mu.Unlock()
-		return nil
+		return errors.New("linux flow reader already started or stopped")
 	}
 	if r.flowMap == nil {
 		r.mu.Unlock()
@@ -93,7 +92,6 @@ func (r *LinuxReader) Start(ctx context.Context, eventCh chan<- RawFlowEvent) er
 		return fmt.Errorf("failed to create ring buffer reader: %w", err)
 	}
 	r.ringbuf = reader
-	r.running = true
 	stopCh := r.stopCh
 	r.mu.Unlock()
 	contextDone := make(chan struct{})
@@ -111,17 +109,8 @@ func (r *LinuxReader) Start(ctx context.Context, eventCh chan<- RawFlowEvent) er
 	defer func() {
 		close(contextDone)
 		<-contextWatcherDone
-		// A caller may cancel Start without calling Stop. Release the reader and
-		// make a later Start observe a clean, restartable state. Stop() may have
-		// already closed the same reader; ringbuf.Reader.Close is idempotent.
-		r.mu.Lock()
-		if r.ringbuf == reader {
-			r.ringbuf = nil
-			r.running = false
-			r.stopCh = make(chan struct{})
-		}
-		r.mu.Unlock()
-		_ = reader.Close()
+		// Terminal errors and cancellation also end this reader session.
+		_ = r.Stop()
 	}()
 
 	slog.Default().Info("linux flow reader started")
@@ -180,24 +169,18 @@ func (r *LinuxReader) Stop() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if !r.running {
+	if r.stopCh == nil {
 		return nil
 	}
-	r.running = false
 	close(r.stopCh)
-
-	var closeErr error
-	if r.ringbuf != nil {
-		if err := r.ringbuf.Close(); err != nil {
-			closeErr = fmt.Errorf("failed to close ring buffer: %w", err)
-		}
-		r.ringbuf = nil
+	r.stopCh = nil
+	if r.ringbuf == nil {
+		return nil
 	}
-	// A monitor may be restarted after a clean stop. Keep the closed channel
-	// private to the completed reader and give the next Start call a fresh one.
-	r.stopCh = make(chan struct{})
+	closeErr := r.ringbuf.Close()
+	r.ringbuf = nil
 	if closeErr != nil {
-		return closeErr
+		return fmt.Errorf("failed to close ring buffer: %w", closeErr)
 	}
 
 	slog.Default().Info("linux flow reader stopped")
@@ -212,7 +195,7 @@ func (r *LinuxReader) Available() bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.flowMap != nil
+	return r.flowMap != nil && r.stopCh != nil && r.ringbuf == nil
 }
 
 func linuxMonotonicNS() int64 {

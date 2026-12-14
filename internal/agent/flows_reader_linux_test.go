@@ -139,7 +139,7 @@ func TestValidatePinnedAgentStatus(t *testing.T) {
 }
 
 func TestOpenPinnedFlowReaderRejectsRelativeRoot(t *testing.T) {
-	if _, err := OpenPinnedFlowReader("relative/bpffs"); err == nil || !strings.Contains(err.Error(), "not absolute") {
+	if _, err := OpenPinnedFlowReader("relative/bpffs", nil); err == nil || !strings.Contains(err.Error(), "not absolute") {
 		t.Fatalf("OpenPinnedFlowReader error = %v, want an absolute-path validation error", err)
 	}
 }
@@ -156,7 +156,7 @@ func TestOpenPinnedFlowReaderRejectsSymlinkedRootComponent(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(target, "bpffs"), 0o755); err != nil {
 		t.Fatalf("create symlink target root: %v", err)
 	}
-	if _, err := OpenPinnedFlowReader(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, err := OpenPinnedFlowReader(root, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("OpenPinnedFlowReader error = %v, want an intermediate symlink rejection", err)
 	}
 }
@@ -219,7 +219,7 @@ func TestOpenPinnedFlowReaderRejectsSymlinkedPaths(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "bpffs")
 			test.setup(t, root)
-			if _, err := OpenPinnedFlowReader(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+			if _, err := OpenPinnedFlowReader(root, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
 				t.Fatalf("OpenPinnedFlowReader error = %v, want a symlink rejection", err)
 			}
 		})
