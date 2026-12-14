@@ -19,9 +19,10 @@ each failure. Record any intentional change to these observations separately.
 
 ## Node coverage and bootstrap
 
-Check [both DaemonSets by node name](deployment.md#install) against the intended
-workload nodes. Custom taints can admit only the initializer. Both processes
-share a service account and writable runtime storage, so both must be trusted.
+Run [the coverage check](deployment.md#install) after rollout. It verifies both
+DaemonSets by controller UID and node name against the Linux node inventory.
+Custom taints can admit only the initializer. Both processes share a service
+account and writable runtime storage, so both must be trusted.
 The initializer periodically refreshes its record. Failed refreshes can leave
 the previous successful record in place. Process liveness gives no freshness
 bound.
@@ -41,6 +42,19 @@ of guarded parents are blocked in both directions. Classified, unselected
 workloads retain default allow. An unguarded fixture cannot establish these
 new-workload guarantees. Pins survive process loss within one boot. Reboot
 coverage requires the [pre-runtime gate](deployment.md#reboot-protection-on-systemd-nodes).
+
+## Flow observation
+
+Each [monitor](../internal/flow/monitor.go) owns one reader session after
+successful startup. Subscribe before startup to capture the first event.
+Cancellation, reader exit and explicit stop all end the session. Stop waits
+for reader shutdown, fan-out and discard accounting. A retry opens a new
+session. The agent keeps the exclusive ring reader and fans events out to
+bounded CLI and exporter subscriptions. A slow subscriber loses only its own
+events. The exporter drains queued events against the existing attribution
+history, with separate counters for saturation and shutdown losses. When the
+CLI reads the ring directly, it reports discarded userspace records on stderr
+at shutdown.
 
 ## Candidate validity
 
