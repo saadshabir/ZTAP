@@ -8,12 +8,28 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/saadshabir/ZTAP/internal/measurement"
 )
 
 const (
 	testKernelRelease = "6.1.0-test"
 	testRunID         = "test-phase5-run"
 )
+
+func referenceMetadata() measurement.Metadata {
+	return measurement.Metadata{
+		TimestampUTC: "2026-09-19T00:00:00Z",
+		RunID:        testRunID,
+		GoVersion:    "go1.26.6",
+		GOOS:         "linux",
+		GOARCH:       "amd64",
+		CPUs:         2,
+		Subjects:     referenceSubjects,
+		Policies:     referencePolicies,
+		Rules:        referenceRules,
+	}
+}
 
 func TestVerifyDirectoryAcceptsCompleteEvidenceSet(t *testing.T) {
 	directory := t.TempDir()
@@ -29,10 +45,7 @@ func TestVerifyDirectoryAcceptsCompleteEvidenceSet(t *testing.T) {
 	}
 
 	write("phase5-performance.json", referenceEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		Subjects:         referenceSubjects,
-		Policies:         referencePolicies,
-		Rules:            referenceRules,
+		Metadata:         referenceMetadata(),
 		ApplySamplesMS:   []float64{100, 150, 200},
 		ApplyP95MS:       200,
 		ApplyBudgetMS:    applyBudgetMS,
@@ -43,55 +56,47 @@ func TestVerifyDirectoryAcceptsCompleteEvidenceSet(t *testing.T) {
 		KernelPathScope:  referenceKernelPathScope,
 	})
 	write("phase5-flow.json", flowEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
+		Metadata:      referenceMetadata(),
 		RequestedRate: flowRate, TrafficPattern: flowTrafficPattern, DurationSeconds: flowSeconds, Decisions: flowRate * flowSeconds,
 		DeliveredEvents: flowRate * flowSeconds, AccountingTotal: flowRate * flowSeconds, AccountingBalanced: true,
-		Scope: flowScope,
-	})
+		Scope: flowScope})
 	write("phase5-packet.json", validPacketEvidence())
 	write("phase5-agent.json", activationEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, CgroupRoot: "/sys/fs/cgroup", BPFFSRoot: "/sys/fs/bpf", Scope: activationScope,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
 		ActivationMS: []float64{100, 200, 300}, ActivationP95: 300, BudgetMS: activationBudget,
 	})
 	write("phase5-agent-reconcile.json", reconciliationEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, Scope: reconciliationScope,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules, Samples: repeatedSamples,
+		Samples:     repeatedSamples,
 		ReconcileMS: []float64{100, 200, 300}, ReconcileP95: 300, BudgetMS: reconcileBudget,
 	})
 	write("phase5-agent-event.json", eventEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, Scope: eventScope,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
 		EventMS: []float64{100, 200, 300}, EventP95: 300, BudgetMS: eventBudget,
 	})
 	write("phase5-agent-pod-start.json", podStartEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, Scope: podStartScope,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
 		Samples: repeatedSamples, InitialClassifications: referenceSubjects,
 		PodStart: []float64{1, 2, 3}, PodStartP95: 3,
 	})
 	write("phase5-agent-restart.json", restartEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, Scope: restartScope,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
 		RestartMS: []float64{10, 20, 30}, RestartP95: 30,
 	})
 	write("phase5-agent-crash.json", crashEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, Scope: crashScope,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
 		Samples: repeatedSamples, CrashGapMS: []float64{1, 2, 3}, CrashGapP95: 3,
 	})
 	write("phase5-agent-resource.json", resourceEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, Scope: resourceScope,
-		Samples: repeatedSamples, QuietSeconds: 5, Subjects: referenceSubjects,
-		Policies: referencePolicies, Rules: referenceRules,
+		Samples: repeatedSamples, QuietSeconds: 5,
 		ClockTicks:     100,
 		CPUCoreSamples: []float64{0.01, 0.02, 0.03}, RSSMiBSamples: []float64{100, 110, 120},
 		MaxCPUCore: 0.03, MaxRSSMiB: 120, CPUBudgetCores: cpuBudgetCores, RSSBudgetMiB: rssBudgetMiB,
@@ -186,8 +191,8 @@ func TestVerifyDirectoryAcceptsCompleteEvidenceSet(t *testing.T) {
 
 func validPacketEvidence() packetEvidence {
 	return packetEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules, Samples: repeatedSamples,
+		Metadata:            referenceMetadata(),
+		Samples:             repeatedSamples,
 		RoundTripsPerSample: packetRoundTrips, TCPBytesPerSample: packetTCPBytes,
 		BaselineLatencyP99US: []float64{1, 2, 3}, EnforcedLatencyP99US: []float64{2, 4, 5},
 		LatencyDeltaP99US: 2, LatencyBudgetUS: latencyBudgetUS,
@@ -224,10 +229,12 @@ func referenceMapMemoryEntries(cpus int) []mapMemoryEvidence {
 
 func TestValidateFlowRequiresComponentAccounting(t *testing.T) {
 	evidence := flowEvidence{
-		RunID:              testRunID,
-		Subjects:           referenceSubjects,
-		Policies:           referencePolicies,
-		Rules:              referenceRules,
+		Metadata: measurement.Metadata{
+			RunID:    testRunID,
+			Subjects: referenceSubjects,
+			Policies: referencePolicies,
+			Rules:    referenceRules,
+		},
 		RequestedRate:      flowRate,
 		TrafficPattern:     flowTrafficPattern,
 		DurationSeconds:    flowSeconds,
@@ -236,8 +243,7 @@ func TestValidateFlowRequiresComponentAccounting(t *testing.T) {
 		RateLimitedEvents:  1,
 		AccountingTotal:    flowRate * flowSeconds,
 		AccountingBalanced: true,
-		Scope:              flowScope,
-	}
+		Scope:              flowScope}
 	if err := validateFlow(evidence); err == nil {
 		t.Fatal("validateFlow accepted accounting total that omits a component")
 	}
@@ -246,10 +252,12 @@ func TestValidateFlowRequiresComponentAccounting(t *testing.T) {
 func TestValidateFlowRejectsImpossibleDecisionRate(t *testing.T) {
 	decisions := uint64(flowRate*flowSeconds + flowRate*2)
 	evidence := flowEvidence{
-		RunID:              testRunID,
-		Subjects:           referenceSubjects,
-		Policies:           referencePolicies,
-		Rules:              referenceRules,
+		Metadata: measurement.Metadata{
+			RunID:    testRunID,
+			Subjects: referenceSubjects,
+			Policies: referencePolicies,
+			Rules:    referenceRules,
+		},
 		RequestedRate:      flowRate,
 		TrafficPattern:     flowTrafficPattern,
 		DurationSeconds:    flowSeconds,
@@ -257,8 +265,7 @@ func TestValidateFlowRejectsImpossibleDecisionRate(t *testing.T) {
 		DeliveredEvents:    decisions,
 		AccountingTotal:    decisions,
 		AccountingBalanced: true,
-		Scope:              flowScope,
-	}
+		Scope:              flowScope}
 	if err := validateFlow(evidence); err == nil {
 		t.Fatal("validateFlow accepted a decision count above the one-packet-per-millisecond rate")
 	}
@@ -266,12 +273,10 @@ func TestValidateFlowRejectsImpossibleDecisionRate(t *testing.T) {
 
 func TestValidateFlowRejectsInflatedDuration(t *testing.T) {
 	evidence := flowEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
+		Metadata:      referenceMetadata(),
 		RequestedRate: flowRate, TrafficPattern: flowTrafficPattern, DurationSeconds: flowMaxSeconds + 1,
 		Decisions: flowRate * flowSeconds, DeliveredEvents: flowRate * flowSeconds,
-		AccountingTotal: flowRate * flowSeconds, AccountingBalanced: true, Scope: flowScope,
-	}
+		AccountingTotal: flowRate * flowSeconds, AccountingBalanced: true, Scope: flowScope}
 	if err := validateFlow(evidence); err == nil {
 		t.Fatal("validateFlow accepted an overlong flow measurement duration")
 	}
@@ -279,15 +284,7 @@ func TestValidateFlowRejectsInflatedDuration(t *testing.T) {
 
 func TestValidateReferenceRecomputesMapMemoryHistory(t *testing.T) {
 	evidence := referenceEvidence{
-		TimestampUTC:     "2026-09-19T00:00:00Z",
-		RunID:            testRunID,
-		GoVersion:        "go1.26.6",
-		GOOS:             "linux",
-		GOARCH:           "amd64",
-		CPUs:             2,
-		Subjects:         referenceSubjects,
-		Policies:         referencePolicies,
-		Rules:            referenceRules,
+		Metadata:         referenceMetadata(),
 		ApplySamplesMS:   []float64{100, 150, 200},
 		ApplyP95MS:       200,
 		ApplyBudgetMS:    applyBudgetMS,
@@ -480,9 +477,9 @@ func TestValidatePacketRequiresReferenceEnvironment(t *testing.T) {
 
 func TestValidatePodStartRequiresReferenceFixture(t *testing.T) {
 	evidence := podStartEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		KernelRelease: testKernelRelease, Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
-		Samples: repeatedSamples, InitialClassifications: referenceSubjects,
+		Metadata:      referenceMetadata(),
+		KernelRelease: testKernelRelease,
+		Samples:       repeatedSamples, InitialClassifications: referenceSubjects,
 		PodStart: []float64{1, 2, 3}, PodStartP95: 3, Scope: podStartScope,
 	}
 	if err := validatePodStart(evidence); err != nil {
@@ -508,11 +505,10 @@ func TestValidateEvidenceRequiresProducerMetadata(t *testing.T) {
 	}
 
 	flow := flowEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules, Scope: flowScope,
+		Metadata:      referenceMetadata(),
+		Scope:         flowScope,
 		RequestedRate: flowRate, DurationSeconds: flowSeconds, Decisions: flowRate * flowSeconds,
-		DeliveredEvents: flowRate * flowSeconds, AccountingTotal: flowRate * flowSeconds, AccountingBalanced: true,
-	}
+		DeliveredEvents: flowRate * flowSeconds, AccountingTotal: flowRate * flowSeconds, AccountingBalanced: true}
 	if err := validateFlow(flow); err == nil {
 		t.Fatal("validateFlow accepted missing traffic-pattern metadata")
 	}
@@ -520,12 +516,20 @@ func TestValidateEvidenceRequiresProducerMetadata(t *testing.T) {
 
 func TestValidateFlowRequiresReferenceFixture(t *testing.T) {
 	evidence := flowEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		Subjects: referenceSubjects - 1, Policies: referencePolicies, Rules: referenceRules,
+		Metadata: measurement.Metadata{
+			TimestampUTC: "2026-09-19T00:00:00Z",
+			RunID:        testRunID,
+			GoVersion:    "go1.26.6",
+			GOOS:         "linux",
+			GOARCH:       "amd64",
+			CPUs:         2,
+			Subjects:     referenceSubjects - 1,
+			Policies:     referencePolicies,
+			Rules:        referenceRules,
+		},
 		RequestedRate: flowRate, TrafficPattern: flowTrafficPattern, DurationSeconds: flowSeconds,
 		Decisions: flowRate * flowSeconds, DeliveredEvents: flowRate * flowSeconds,
-		AccountingTotal: flowRate * flowSeconds, AccountingBalanced: true, Scope: flowScope,
-	}
+		AccountingTotal: flowRate * flowSeconds, AccountingBalanced: true, Scope: flowScope}
 	if err := validateFlow(evidence); err == nil {
 		t.Fatal("validateFlow accepted a flow transcript from the wrong fixture shape")
 	}
@@ -545,9 +549,9 @@ func TestValidateFlowRequiresReferenceFixture(t *testing.T) {
 
 func TestValidateCrashRequiresReferenceFixture(t *testing.T) {
 	evidence := crashEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		KernelRelease: testKernelRelease, Subjects: referenceSubjects, Policies: referencePolicies, Rules: referenceRules,
-		Samples: repeatedSamples, CrashGapMS: []float64{1, 2, 3}, CrashGapP95: 3, Scope: crashScope,
+		Metadata:      referenceMetadata(),
+		KernelRelease: testKernelRelease,
+		Samples:       repeatedSamples, CrashGapMS: []float64{1, 2, 3}, CrashGapP95: 3, Scope: crashScope,
 	}
 	if err := validateCrash(evidence); err != nil {
 		t.Fatalf("valid crash evidence rejected: %v", err)
@@ -697,8 +701,14 @@ func TestVerifyEnvironmentFileAcceptsReferenceProvenance(t *testing.T) {
 		t.Fatal("environment evidence accepted a malformed source commit without an expected value")
 	}
 	referencePayload, err := json.Marshal(referenceEvidence{
-		RunID: "github-77-commit", GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
-		ApplySamplesMS: []float64{}, MapMemory: []mapMemoryEvidence{}, MapMemoryHistory: []mapMemorySnapshot{},
+		Metadata: measurement.Metadata{
+			RunID:     "github-77-commit",
+			GoVersion: "go1.26.6",
+			GOOS:      "linux",
+			GOARCH:    "amd64",
+			CPUs:      2,
+		},
+		KernelPathScope: referenceKernelPathScope, ApplySamplesMS: []float64{}, MapMemory: []mapMemoryEvidence{}, MapMemoryHistory: []mapMemorySnapshot{},
 	})
 	if err != nil {
 		t.Fatalf("marshal reference provenance: %v", err)
@@ -706,7 +716,7 @@ func TestVerifyEnvironmentFileAcceptsReferenceProvenance(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(directory, "phase5-performance.json"), referencePayload, 0o600); err != nil {
 		t.Fatalf("write reference provenance: %v", err)
 	}
-	resourcePayload, err := json.Marshal(resourceEvidence{ClockTicks: 100, CPUCoreSamples: []float64{}, RSSMiBSamples: []float64{}})
+	resourcePayload, err := json.Marshal(resourceEvidence{Scope: resourceScope, ClockTicks: 100, CPUCoreSamples: []float64{}, RSSMiBSamples: []float64{}})
 	if err != nil {
 		t.Fatalf("marshal resource provenance: %v", err)
 	}
@@ -755,7 +765,14 @@ func TestVerifyEnvironmentMatchesEvidenceRejectsMixedToolchain(t *testing.T) {
 	directory := t.TempDir()
 	environmentPath := filepath.Join(directory, "phase5-environment.txt")
 	writeEnvironmentFixture(t, environmentPath, validEnvironmentValues())
-	payload, err := json.Marshal(referenceEvidence{GoVersion: "go1.27.1", GOOS: "linux", GOARCH: "amd64", CPUs: 2})
+	payload, err := json.Marshal(referenceEvidence{
+		Metadata: measurement.Metadata{
+			GoVersion: "go1.27.1",
+			GOOS:      "linux",
+			GOARCH:    "amd64",
+			CPUs:      2,
+		},
+	})
 	if err != nil {
 		t.Fatalf("marshal mixed reference evidence: %v", err)
 	}
@@ -1149,6 +1166,43 @@ func TestVerifyHostedEvidenceAcceptsReferenceBundle(t *testing.T) {
 		"fail_open_end_ns=3500000000",
 		"fail_open_interval_ms=2500",
 	}, "\n") + "\n"
+	t.Run("current hosted evidence", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, os.DirFS(capabilityDirectory)); err != nil {
+			t.Fatal(err)
+		}
+		// Use a temporary copy of the retained probe transcripts as test inputs.
+		source := filepath.Join("..", "..", "docs", "evidence", "restart-continuity-2026-10-09")
+		if err := os.CopyFS(dir, os.DirFS(source)); err != nil {
+			t.Fatal(err)
+		}
+		write(dir, "capability-agent-smoke.txt", strings.Replace(smokeEvidence,
+			"capability-only DaemonSet attached and enforced the smoke policy", "smoke_enforcement=passed", 1))
+		revision := strings.Repeat("a", 40)
+		if err := verifyHostedBundle(ebpfDirectory, dir, revision); err == nil {
+			t.Fatal("accepted an image-only rollback")
+		}
+		upgrade := upgradeEvidence{Schema: 3, Original: "new", Compatible: "old", Rollback: true, Current: revision, Previous: previousAgentRevision}
+		payload, err := json.Marshal(upgrade)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(dir, "rolling-compatible-upgrade.json", string(payload))
+		if err := verifyHostedBundle(ebpfDirectory, dir, revision); err != nil {
+			t.Fatalf("valid current hosted evidence rejected: %v", err)
+		}
+		if err := verifyHostedBundle(ebpfDirectory, dir, strings.Repeat("b", 40)); err == nil {
+			t.Fatal("accepted a different candidate revision")
+		}
+		write(dir, "rolling-fail-open-evidence.txt", rollingEvidence)
+		if err := verifyHostedBundle(ebpfDirectory, dir, revision); err == nil {
+			t.Fatal("accepted legacy fail-open timing as continuity proof")
+		}
+		write(dir, "capability-agent-smoke.txt", smokeEvidence)
+		if err := verifyHostedEvidence(ebpfDirectory, dir); err == nil {
+			t.Fatal("accepted versioned executable evidence with legacy measurements")
+		}
+	})
 	rollingPath := write(capabilityDirectory, "rolling-fail-open-evidence.txt", rollingEvidence)
 
 	if err := verifyHostedEvidence(ebpfDirectory, capabilityDirectory); err != nil {
@@ -2323,11 +2377,8 @@ func TestValidateHostedRollingEvidenceRejectsAgentUnrelatedToSmokeClient(t *test
 
 func TestValidateActivationRequiresDocumentedBudget(t *testing.T) {
 	evidence := activationEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, CgroupRoot: "/sys/fs/cgroup", BPFFSRoot: "/sys/fs/bpf", Scope: activationScope,
-		Subjects:      referenceSubjects,
-		Policies:      referencePolicies,
-		Rules:         referenceRules,
 		ActivationMS:  []float64{100, 200, 300},
 		ActivationP95: 300,
 		BudgetMS:      activationBudget,
@@ -2343,11 +2394,8 @@ func TestValidateActivationRequiresDocumentedBudget(t *testing.T) {
 
 func TestValidateActivationRequiresReferenceRoots(t *testing.T) {
 	evidence := activationEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, CgroupRoot: "/sys/fs/cgroup", BPFFSRoot: "/sys/fs/bpf", Scope: activationScope,
-		Subjects:      referenceSubjects,
-		Policies:      referencePolicies,
-		Rules:         referenceRules,
 		ActivationMS:  []float64{100, 200, 300},
 		ActivationP95: 300,
 		BudgetMS:      activationBudget,
@@ -2368,13 +2416,10 @@ func TestValidateActivationRequiresReferenceRoots(t *testing.T) {
 
 func TestValidateResourceRecomputesMaximums(t *testing.T) {
 	evidence := resourceEvidence{
-		TimestampUTC: "2026-09-19T00:00:00Z", RunID: testRunID, GoVersion: "go1.26.6", GOOS: "linux", GOARCH: "amd64", CPUs: 2,
+		Metadata:      referenceMetadata(),
 		KernelRelease: testKernelRelease, Scope: resourceScope,
 		Samples:        repeatedSamples,
 		QuietSeconds:   5,
-		Subjects:       referenceSubjects,
-		Policies:       referencePolicies,
-		Rules:          referenceRules,
 		ClockTicks:     100,
 		CPUCoreSamples: []float64{0.01, 0.02, 0.03},
 		RSSMiBSamples:  []float64{100, 110, 120},

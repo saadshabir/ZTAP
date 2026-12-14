@@ -6,20 +6,19 @@ package enforcer
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/saadshabir/ZTAP/internal/measurement"
 	"github.com/saadshabir/ZTAP/internal/policy"
 )
 
@@ -30,30 +29,6 @@ const (
 	// Multi-second transfers make TCP throughput less sensitive to short runner pauses.
 	phase5TCPBytes = 8 << 30
 )
-
-type phase5PacketEvidence struct {
-	TimestampUTC            string    `json:"timestamp_utc"`
-	RunID                   string    `json:"run_id"`
-	GoVersion               string    `json:"go_version"`
-	GOOS                    string    `json:"goos"`
-	GOARCH                  string    `json:"goarch"`
-	CPUs                    int       `json:"cpus"`
-	Subjects                int       `json:"subjects"`
-	Policies                int       `json:"policies"`
-	Rules                   int       `json:"rules"`
-	Samples                 int       `json:"samples"`
-	RoundTripsPerSample     int       `json:"round_trips_per_sample"`
-	TCPBytesPerSample       int       `json:"tcp_bytes_per_sample"`
-	BaselineLatencyP99US    []float64 `json:"baseline_latency_p99_us"`
-	EnforcedLatencyP99US    []float64 `json:"enforced_latency_p99_us"`
-	LatencyDeltaP99US       float64   `json:"latency_delta_p99_us"`
-	LatencyBudgetUS         float64   `json:"latency_budget_us"`
-	BaselineTCPMbps         []float64 `json:"baseline_tcp_mbps"`
-	EnforcedTCPMbps         []float64 `json:"enforced_tcp_mbps"`
-	MaxThroughputRegression float64   `json:"max_throughput_regression_percent"`
-	ThroughputBudgetPercent float64   `json:"throughput_budget_percent"`
-	Scope                   string    `json:"scope"`
-}
 
 // TestPhase5PacketAndTCPPerformance compares real loopback packets in one
 // selected subject of the full reference fixture with the cgroup programs
@@ -66,6 +41,7 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 	}
 	requireLinuxEBPFRoot(t)
 
+	guarded := new(measurement.GuardPacketSamples)
 	baselineLatency := make([]float64, 0, phase5PacketSamples)
 	enforcedLatency := make([]float64, 0, phase5PacketSamples)
 	baselineTCP := make([]float64, 0, phase5PacketSamples)
@@ -73,7 +49,7 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 	// Complete one detached/attached pass without recording it so loopback,
 	// cgroup-link, and map paths are warm for the three retained samples.
 	for sample := 0; sample < phase5PacketSamples+1; sample++ {
-		root := createTestCgroup(t)
+		root := createSubCgroup(t, createTestCgroup(t), "kubepods.slice")
 		owners := make(map[uint64]WorkloadIdentity, phase5ReferenceSubjects)
 		subjectIDs := make([]uint64, 0, phase5ReferenceSubjects)
 		var cgroup string
@@ -95,9 +71,10 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 		baselineUDPP99 := runPhase5UDPLatency(t, cgroup, baselineUDP, phase5PacketRoundTrips)
 		baselineTCPDuration := runPhase5TCPTransfer(t, cgroup, baselineTCPListener, phase5TCPBytes)
 
+		pins := createEngineTestBPFFSRoot(t)
 		engine, err := NewLinuxEngine(context.Background(), LinuxEngineOptions{
 			CgroupRoot: "/sys/fs/cgroup",
-			BPFFSRoot:  createEngineTestBPFFSRoot(t),
+			BPFFSRoot:  pins,
 			AgentEpoch: uint64(100 + sample),
 		})
 		if err != nil {
@@ -145,9 +122,33 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 		if err := engine.Close(); err != nil {
 			t.Fatalf("close packet-performance engine sample %d: %v", sample+1, err)
 		}
+		// Repeat with the same listeners, subjects and rule set under the
+		// inherited guard. Never stack a second engine on the old links.
+		if err := RemoveEnforcement(t.Context(), pins); err != nil {
+			t.Fatal(err)
+		}
+		bootstrap := createSubCgroup(t, root, "agent.scope")
+		options := productionGuardTestOptions(t, root, bootstrap, pins)
+		protected, err := NewLinuxEngine(t.Context(), options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set := phase5PacketPolicySet(t, subjectIDs, uint16(enforcedUDP.LocalAddr().(*net.UDPAddr).Port), uint16(enforcedTCPListener.Addr().(*net.TCPAddr).Port))
+		set.ClassifiedCgroups = subjectIDs
+		if _, err := protected.Apply(t.Context(), Candidate{Owners: owners, Policy: set}); err != nil {
+			_ = protected.Close()
+			t.Fatal(err)
+		}
+		guardedUDP := runPhase5UDPLatency(t, cgroup, enforcedUDP, phase5PacketRoundTrips)
+		guardedTCP := runPhase5TCPTransfer(t, cgroup, enforcedTCPListener, phase5TCPBytes)
+		if err := protected.Close(); err != nil {
+			t.Fatal(err)
+		}
 		if sample == 0 {
 			continue
 		}
+		guarded.Latency = append(guarded.Latency, float64(guardedUDP)/float64(time.Microsecond))
+		guarded.TCP = append(guarded.TCP, phase5TCPMbps(phase5TCPBytes, guardedTCP))
 		baselineLatency = append(baselineLatency, float64(baselineUDPP99)/float64(time.Microsecond))
 		baselineTCP = append(baselineTCP, phase5TCPMbps(phase5TCPBytes, baselineTCPDuration))
 		enforcedLatency = append(enforcedLatency, float64(enforcedUDPP99)/float64(time.Microsecond))
@@ -167,16 +168,9 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 			}
 		}
 	}
-	evidence := phase5PacketEvidence{
-		TimestampUTC:            time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:                   phase5RunID(t),
-		GoVersion:               runtime.Version(),
-		GOOS:                    runtime.GOOS,
-		GOARCH:                  runtime.GOARCH,
-		CPUs:                    runtime.NumCPU(),
-		Subjects:                phase5ReferenceSubjects,
-		Policies:                phase5ReferencePolicies,
-		Rules:                   phase5ReferenceRules,
+	evidence := measurement.PacketEvidence{
+		Guarded:                 guarded,
+		Metadata:                measurement.Capture(t, "packet-detached-attached", "reference-v1", phase5ReferenceSubjects, phase5ReferencePolicies, phase5ReferenceRules),
 		Samples:                 phase5PacketSamples,
 		RoundTripsPerSample:     phase5PacketRoundTrips,
 		TCPBytesPerSample:       phase5TCPBytes,
@@ -188,11 +182,10 @@ func TestPhase5PacketAndTCPPerformance(t *testing.T) {
 		EnforcedTCPMbps:         enforcedTCP,
 		MaxThroughputRegression: maxRegression,
 		ThroughputBudgetPercent: 10,
-		Scope:                   "full 250-subject/2,500-rule real-cgroup fixture with loopback UDP round trips and TCP transfers from one selected subject, cgroup eBPF detached versus attached",
 	}
 	// Preserve the measured arrays even when a budget fails, so the hosted
 	// evidence artifact contains the raw result that caused the gate to fail.
-	writePhase5PacketEvidence(t, evidence)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_PACKET_OUTPUT", evidence)
 	if latencyDelta > evidence.LatencyBudgetUS {
 		t.Fatalf("packet latency p99 delta = %.2fµs, want <= %.2fµs", latencyDelta, evidence.LatencyBudgetUS)
 	}
@@ -539,19 +532,4 @@ func phase5TCPMbps(bytes int, duration time.Duration) float64 {
 		return 0
 	}
 	return float64(bytes) * 8 / duration.Seconds() / 1_000_000
-}
-
-func writePhase5PacketEvidence(t *testing.T, evidence phase5PacketEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode packet performance evidence: %v", err)
-	}
-	t.Logf("packet performance evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_PACKET_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote packet performance evidence to %s", output)
 }

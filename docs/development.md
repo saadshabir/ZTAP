@@ -10,9 +10,10 @@ required. Linux is required for privileged eBPF and Kubernetes acceptance
 tests; a non-Linux checkout is suitable for the non-privileged unit tests.
 
 The privileged Linux integration gate vet-checks and executes the
-enforcer, agent, node and CLI integration-tagged package trees, including the native
-agent, flow-reader, cgroup-path, and evidence-writer support tests. The
-Kubernetes acceptance gate runs separately in a disposable kind cluster.
+enforcer, agent, node, CLI and telemetry integration-tagged package trees,
+including native agent, flow-reader, cgroup-path, evidence-writer and OTLP
+acknowledgement tests. The Kubernetes acceptance gate runs separately
+in a disposable kind cluster.
 
 For the complete local workflow, install `make`, clang/LLVM with the
 configured `clang-18` binary, Docker, `kubectl`, and kind. `golangci-lint`,

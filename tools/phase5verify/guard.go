@@ -152,17 +152,50 @@ func validateHostedGuardEvidence(directory string) error {
 	if uninstall.Schema != 2 || uninstall.Kernel != kernel || uninstall.Runtime != runtime || !uninstall.Competing || !uninstall.Preserved || !uninstall.Removed || !uninstall.Retry {
 		return errors.New("missing or inconsistent explicit uninstall evidence")
 	}
-	var upgrade struct {
-		Schema     int    `json:"schema_version"`
-		Original   string `json:"original_image"`
-		Compatible string `json:"compatible_image"`
-		Rollback   bool   `json:"rollback_completed"`
-	}
-	if err := readEvidence(filepath.Join(directory, "rolling-compatible-upgrade.json"), &upgrade); err != nil {
+	return nil
+}
+
+// Keep the verifier independent of the revision reported by the kind probe.
+// This is the pre-refactor executable built by migration-ci.yml.
+const previousAgentRevision = "2e244ab054dc03c1251753dc146d503507886330"
+
+type upgradeEvidence struct {
+	Schema     int    `json:"schema_version"`
+	Original   string `json:"original_image"`
+	Compatible string `json:"compatible_image"`
+	Rollback   bool   `json:"rollback_completed"`
+	Previous   string `json:"previous_commit,omitempty"`
+	Current    string `json:"current_commit,omitempty"`
+}
+
+func verifyUpgrade(directory, expected string) error {
+	revision, err := readUpgradeRevision(directory)
+	if err != nil {
 		return err
 	}
-	if upgrade.Schema != 2 || upgrade.Original == "" || upgrade.Compatible == "" || upgrade.Original == upgrade.Compatible || !upgrade.Rollback {
-		return errors.New("missing compatible image replacement/rollback evidence")
+	if expected != "" && revision != expected {
+		return fmt.Errorf("upgrade candidate revision %q, want %q", revision, expected)
 	}
 	return nil
+}
+
+// Historical image-only records return an empty revision.
+func readUpgradeRevision(directory string) (string, error) {
+	var upgrade upgradeEvidence
+	if err := readEvidence(filepath.Join(directory, "rolling-compatible-upgrade.json"), &upgrade); err != nil {
+		return "", err
+	}
+	if upgrade.Original == "" || upgrade.Compatible == "" || upgrade.Original == upgrade.Compatible || !upgrade.Rollback {
+		return "", errors.New("missing compatible image replacement/rollback evidence")
+	}
+	if upgrade.Schema == 2 {
+		return "", nil
+	}
+	if upgrade.Schema != 3 || !revisionPattern.MatchString(upgrade.Current) || upgrade.Previous == upgrade.Current {
+		return "", errors.New("missing or inconsistent previous/current executable revisions")
+	}
+	if upgrade.Previous != previousAgentRevision {
+		return "", fmt.Errorf("previous executable revision %q, want %q", upgrade.Previous, previousAgentRevision)
+	}
+	return upgrade.Current, nil
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/saadshabir/ZTAP/internal/flow"
@@ -79,7 +80,7 @@ func TestStartStreamingFlowMonitorCleansReaderWhenStartupIsCanceled(t *testing.T
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	reader := &startupCleanupFlowReader{}
-	_, _, err := startStreamingFlowMonitor(ctx, reader)
+	_, _, err := startStreamingFlowMonitor(ctx, reader, new(atomic.Uint64))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("startup error = %v, want context.Canceled", err)
 	}
@@ -93,7 +94,7 @@ func TestStartStreamingFlowMonitorPreservesCleanupFailure(t *testing.T) {
 	cancel()
 	stopErr := errors.New("reader close failed")
 	reader := &startupCleanupFlowReader{stopErr: stopErr}
-	_, _, err := startStreamingFlowMonitor(ctx, reader)
+	_, _, err := startStreamingFlowMonitor(ctx, reader, new(atomic.Uint64))
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, stopErr) {
 		t.Fatalf("startup cleanup error = %v, want cancellation and close failure", err)
 	}

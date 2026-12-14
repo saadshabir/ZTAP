@@ -8,6 +8,6 @@ import (
 	"github.com/saadshabir/ZTAP/internal/flow"
 )
 
-func OpenPinnedFlowReader(_ string) (flow.FlowReader, error) {
+func OpenPinnedFlowReader(_ string, _ func(string)) (flow.FlowReader, error) {
 	return nil, errors.New("real flow streaming is supported only on Linux")
 }

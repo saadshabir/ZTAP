@@ -60,8 +60,8 @@ func TestLinuxReaderStartRechecksCancellationAfterWaitingForStateLock(t *testing
 	}
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
-	if reader.running || reader.ringbuf != nil {
-		t.Fatalf("canceled startup created reader state: running=%t ringbuf=%v", reader.running, reader.ringbuf)
+	if reader.stopCh == nil || reader.ringbuf != nil {
+		t.Fatalf("canceled startup created reader state: closed=%t ringbuf=%v", reader.stopCh == nil, reader.ringbuf)
 	}
 }
 
@@ -122,6 +122,9 @@ func TestLinuxReaderContextCancellationClosesBlockedRingReader(t *testing.T) {
 	case <-ringReader.closed:
 	default:
 		t.Fatal("context cancellation did not close the ring reader")
+	}
+	if reader.Available() || reader.Start(t.Context(), make(chan RawFlowEvent)) == nil {
+		t.Fatal("reused a canceled ring reader")
 	}
 }
 

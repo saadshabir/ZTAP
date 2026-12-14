@@ -174,11 +174,7 @@ func (r *mapOwningReader) Available() bool {
 	return !closed && inner != nil && inner.Available()
 }
 
-func OpenPinnedFlowReader(bpffsRoot string) (result flow.FlowReader, resultErr error) {
-	return openObservedPinnedFlowReader(bpffsRoot, nil)
-}
-
-func openObservedPinnedFlowReader(bpffsRoot string, onDrop func(string)) (result flow.FlowReader, resultErr error) {
+func OpenPinnedFlowReader(bpffsRoot string, onDrop func(string)) (result flow.FlowReader, resultErr error) {
 	if bpffsRoot == "" {
 		bpffsRoot = "/sys/fs/bpf"
 	}

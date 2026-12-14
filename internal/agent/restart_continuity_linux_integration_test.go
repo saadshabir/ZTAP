@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/saadshabir/ZTAP/internal/enforcer"
+	"github.com/saadshabir/ZTAP/internal/measurement"
 	"github.com/saadshabir/ZTAP/internal/restartproof"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -339,7 +339,10 @@ func TestPhase5AgentRestartContinuity(t *testing.T) {
 	if len(samples) != phase5AgentRestartSamples {
 		t.Fatal("continuity samples incomplete")
 	}
-	writePhase5AgentRestartEvidence(t, phase5AgentRestartEvidence{SchemaVersion: restartproof.EvidenceVersion, Continuity: samples, TimestampUTC: time.Now().UTC().Format(time.RFC3339Nano), RunID: phase5AgentRunID(t), GoVersion: runtime.Version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, CPUs: runtime.NumCPU(), KernelRelease: phase5AgentKernelRelease(t), Subjects: 1, Policies: 1, Rules: 2, Scope: restartproof.ContinuityScope})
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_AGENT_RESTART_OUTPUT", measurement.RestartEvidence{
+		Metadata:      measurement.Capture(t, "sigterm-continuity", "continuity-v1", 1, 1, 2),
+		SchemaVersion: restartproof.EvidenceVersion, Continuity: samples, KernelRelease: phase5AgentKernelRelease(t),
+	})
 }
 func TestPhase5AgentCrashContinuity(t *testing.T) {
 	if os.Getenv("ZTAP_PHASE5_PERFORMANCE") != "1" {
@@ -354,7 +357,10 @@ func TestPhase5AgentCrashContinuity(t *testing.T) {
 	if len(samples) != phase5AgentCrashSamples {
 		t.Fatal("continuity samples incomplete")
 	}
-	writePhase5AgentCrashEvidence(t, phase5AgentCrashEvidence{SchemaVersion: restartproof.EvidenceVersion, Continuity: samples, Samples: len(samples), TimestampUTC: time.Now().UTC().Format(time.RFC3339Nano), RunID: phase5AgentRunID(t), GoVersion: runtime.Version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, CPUs: runtime.NumCPU(), KernelRelease: phase5AgentKernelRelease(t), Subjects: 1, Policies: 1, Rules: 2, Scope: restartproof.ContinuityScope})
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_AGENT_CRASH_OUTPUT", measurement.CrashEvidence{
+		Metadata:      measurement.Capture(t, "sigkill-continuity", "continuity-v1", 1, 1, 2),
+		SchemaVersion: restartproof.EvidenceVersion, Continuity: samples, Samples: len(samples), KernelRelease: phase5AgentKernelRelease(t),
+	})
 }
 func TestLinuxNativeAgentOutageContinuity(t *testing.T) {
 	for index, mode := range []string{"SIGTERM", "SIGKILL", "SIGSTOP"} {

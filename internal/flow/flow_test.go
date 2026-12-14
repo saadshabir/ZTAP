@@ -303,8 +303,8 @@ func TestMonitorRejectsCanceledContextBeforeStarting(t *testing.T) {
 	}
 	monitor.mu.RLock()
 	defer monitor.mu.RUnlock()
-	if monitor.readerInvoked || monitor.readerDone != nil {
-		t.Fatalf("canceled monitor start created reader state: invoked=%t done=%v", monitor.readerInvoked, monitor.readerDone)
+	if monitor.cancel != nil {
+		t.Fatal("canceled start took ownership")
 	}
 }
 
@@ -572,39 +572,26 @@ func TestMonitorNonCancellableSubscriptionClosesWithMonitor(t *testing.T) {
 	}
 }
 
-func TestMonitorStaleEventProcessorCannotStopNewRun(t *testing.T) {
-	monitor := NewMonitor(&terminalReader{})
-	currentStop := make(chan struct{})
-	staleStop := make(chan struct{})
-	staleEvents := make(chan RawFlowEvent, 1)
-	staleEvents <- RawFlowEvent{DestPort: 443, Protocol: ProtocolTCP, Family: 4}
-	close(staleEvents)
-
-	monitor.mu.Lock()
-	monitor.running = true
-	monitor.started = true
-	monitor.stopCh = currentStop
-	monitor.runGeneration = 2
-	monitor.mu.Unlock()
-	currentEvents := monitor.SubscribeWithDrops(t.Context(), false, nil)
-
-	// This simulates the tail of generation 1 arriving after generation 2
-	// has already taken ownership of the monitor state.
-	monitor.processEvents(t.Context(), staleEvents, time.Now(), staleStop, 1)
-	if !monitor.isRunning() {
-		t.Fatal("stale event processor stopped the current monitor run")
+func TestMonitorOneShot(t *testing.T) {
+	m := NewMonitor(&testReader{})
+	if err := m.Start(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case event := <-currentEvents:
-		t.Fatalf("stale event reached current subscriber: %+v", event)
-	default:
+	if m.Start(t.Context()) == nil {
+		t.Fatal("accepted duplicate start")
+	}
+	if err := m.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if m.Start(t.Context()) == nil {
+		t.Fatal("accepted restart")
 	}
 }
 
 func (m *Monitor) isRunning() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.running
+	return m.cancel != nil && m.subscribers != nil
 }
 
 func TestMonitorIsRunning(t *testing.T) {
@@ -628,7 +615,7 @@ func TestMonitorIsRunning(t *testing.T) {
 	}
 }
 
-func TestMonitorContextCancellationStopsRunAndAllowsRestart(t *testing.T) {
+func TestMonitorContextCancellationEndsSession(t *testing.T) {
 	reader := &testReader{}
 	monitor := NewMonitor(reader)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -654,24 +641,11 @@ func TestMonitorContextCancellationStopsRunAndAllowsRestart(t *testing.T) {
 		t.Fatal("monitor remained running after context cancellation")
 	}
 
-	restartCtx, restartCancel := context.WithCancel(t.Context())
-	defer func() {
-		restartCancel()
-		_ = monitor.Stop()
-	}()
-	if err := monitor.Start(restartCtx); err != nil {
-		t.Fatalf("restart Start() error = %v", err)
+	if err := monitor.Stop(); err != nil {
+		t.Fatal(err)
 	}
-	if !monitor.isRunning() {
-		t.Fatal("monitor did not restart after context cancellation")
-	}
-	restartCancel()
-	deadline = time.Now().Add(time.Second)
-	for monitor.isRunning() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if monitor.isRunning() {
-		t.Fatal("restarted monitor remained running after context cancellation")
+	if monitor.Start(t.Context()) == nil {
+		t.Fatal("accepted restart after cancellation")
 	}
 }
 
@@ -1004,4 +978,48 @@ func TestMonitor_ConcurrentSubscribeUnsubscribe(t *testing.T) {
 
 	// Wait for all goroutines to finish without panic
 	wg.Wait()
+}
+
+type burstReader struct{ sent chan struct{} }
+
+func (r burstReader) Available() bool { return true }
+func (r burstReader) Stop() error     { return nil }
+func (r burstReader) Start(ctx context.Context, out chan<- RawFlowEvent) error {
+	for i := 0; i < 900; i++ {
+		out <- RawFlowEvent{PolicyEpoch: 42}
+	}
+	close(r.sent)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestOneShotJoinsFanoutAndAccountsForEveryRecord(t *testing.T) {
+	reader := burstReader{sent: make(chan struct{})}
+	m := NewMonitor(reader)
+	var dropped, discarded int
+	m.SetDiscardObserver(func(n int) { discarded += n })
+	ch := m.SubscribeWithDrops(context.Background(), true, func() { dropped++ })
+	if err := m.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	<-reader.sent
+	var stops sync.WaitGroup
+	for range 4 {
+		stops.Go(func() {
+			if err := m.Stop(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	stops.Wait()
+	delivered := 0
+	for event := range ch {
+		if event.PolicyEpoch != 42 {
+			t.Fatal("epoch changed")
+		}
+		delivered++
+	}
+	if delivered+dropped+discarded != 900 {
+		t.Fatalf("delivered=%d dropped=%d discarded=%d", delivered, dropped, discarded)
+	}
 }

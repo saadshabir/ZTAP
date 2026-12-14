@@ -458,5 +458,5 @@ if kubectl -n ztap-smoke exec smoke-client -- wget -qO- -T 3 "http://$server_ip:
   exit 1
 fi
 printf '%s\n' 'explicit_clusterip_ipblock_podip=blocked'
-printf '%s\n' 'capability-only DaemonSet attached and enforced the smoke policy'
+printf '%s\n' 'smoke_enforcement=passed'
 ) 2>&1 | tee capability-agent-smoke.txt

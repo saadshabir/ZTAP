@@ -207,3 +207,58 @@ func TestLinuxRecoveryAllowsConfirmedCgroupReplacement(t *testing.T) {
 		}
 	}
 }
+
+// Simulate a previous writer with incompatible packet semantics. Restore the
+// test inventory before explicit cleanup, even when an assertion fails.
+func TestLinuxUpgradeRefusesIncompatibleSemantics(t *testing.T) {
+	requireLinuxEBPFRoot(t)
+	group := createTestCgroup(t)
+	id := mustCgroupID(t, group)
+	opts := LinuxEngineOptions{BPFFSRoot: createEngineTestBPFFSRoot(t)}
+	engine, err := NewLinuxEngine(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = engine.Close() }()
+	allowed, denied := listenEngineTestUDP(t), listenEngineTestUDP(t)
+	port := uint16(allowed.LocalAddr().(*net.UDPAddr).Port)
+	if _, err := engine.Apply(t.Context(), Candidate{Policy: restartProofPolicy(id, port, port), Owners: cgroupOwners(t, group)}); err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := engine.store.maps[durableMetadataPin].Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = metadata.Close() }()
+	if err := engine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var zero uint32
+	var original durableMetadata
+	if err := metadata.Lookup(&zero, &original); err != nil {
+		t.Fatal(err)
+	}
+	incompatible := original
+	incompatible.Semantics--
+	if err := metadata.Put(&zero, &incompatible); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := metadata.Put(&zero, &original); err != nil {
+			t.Error(err)
+		}
+	}()
+	replacement, err := NewLinuxEngine(t.Context(), opts)
+	if err == nil {
+		_ = replacement.Close()
+		t.Fatal("adopted incompatible semantics")
+	}
+	var after durableMetadata
+	if err := metadata.Lookup(&zero, &after); err != nil || after != incompatible {
+		t.Fatalf("refused upgrade changed durable metadata: %v", err)
+	}
+	runUDPSendHelperInCgroup(t, group, allowed.LocalAddr().String())
+	assertEngineUDPDelivery(t, allowed, true)
+	runUDPSendHelperInCgroup(t, group, denied.LocalAddr().String())
+	assertEngineUDPDelivery(t, denied, false)
+}

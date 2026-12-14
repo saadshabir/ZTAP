@@ -9,14 +9,29 @@ import (
 	"strings"
 	"time"
 
+	"github.com/saadshabir/ZTAP/internal/measurement"
 	"github.com/saadshabir/ZTAP/internal/restartproof"
 )
 
 func validateReference(e referenceEvidence) error {
+	if e.Measurement != nil {
+		if e.Guard == nil {
+			return errors.New("missing guarded measurements")
+		}
+		if err := validatePositiveSamples("guarded cold installation", e.Guard.Cold, repeatedSamples); err != nil {
+			return err
+		}
+		if err := validatePositiveSamples("guarded identical snapshot", e.Guard.Identical, repeatedSamples); err != nil {
+			return err
+		}
+		if err := validatePositiveSamples("guarded recovery", e.Guard.Recovery, repeatedSamples); err != nil {
+			return err
+		}
+	}
 	if err := validateEnvironment("reference", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
-	if err := validateExactScope("reference kernel path scope", e.KernelPathScope, referenceKernelPathScope); err != nil {
+	if err := validateLegacyScope(e.Measurement, "reference kernel path scope", e.KernelPathScope, referenceKernelPathScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -222,16 +237,33 @@ func compareMapMemoryExact(expected, actual []mapMemoryEvidence) error {
 }
 
 func validateFlow(e flowEvidence) error {
+	if e.Measurement != nil {
+		replay := e.Replay
+		if replay == nil || replay.Records != 1024 || e.DeliveredEvents < 1024 || len(replay.Received) != repeatedSamples || len(replay.Acknowledged) != repeatedSamples {
+			return errors.New("invalid OTLP replay fixture")
+		}
+		for i, received := range replay.Received {
+			if received != 1024 || replay.Acknowledged[i] != received {
+				return fmt.Errorf("incomplete OTLP replay sample %d: received %d, acknowledged %d", i+1, received, replay.Acknowledged[i])
+			}
+		}
+		if err := validatePositiveSamples("conversion", replay.ConvertMS, repeatedSamples); err != nil {
+			return err
+		}
+		if err := validatePositiveSamples("conversion and OTLP", replay.ExportMS, repeatedSamples); err != nil {
+			return err
+		}
+	}
 	if err := validateEnvironment("flow", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
 		return fmt.Errorf("flow %w", err)
 	}
-	if err := validateExactScope("flow scope", e.Scope, flowScope); err != nil {
+	if err := validateLegacyScope(e.Measurement, "flow scope", e.Scope, flowScope); err != nil {
 		return err
 	}
-	if strings.TrimSpace(e.TrafficPattern) != flowTrafficPattern {
+	if e.Measurement == nil && strings.TrimSpace(e.TrafficPattern) != flowTrafficPattern {
 		return fmt.Errorf("flow traffic pattern = %q, want %q", e.TrafficPattern, flowTrafficPattern)
 	}
 	if e.RequestedRate != flowRate || math.IsNaN(e.DurationSeconds) || math.IsInf(e.DurationSeconds, 0) || e.DurationSeconds < flowSeconds || e.DurationSeconds > flowMaxSeconds {
@@ -260,10 +292,21 @@ func validateFlow(e flowEvidence) error {
 }
 
 func validatePacket(e packetEvidence) error {
+	if e.Measurement != nil {
+		if e.Guarded == nil {
+			return errors.New("missing guarded packet samples")
+		}
+		if err := validatePositiveSamples("guarded UDP", e.Guarded.Latency, repeatedSamples); err != nil {
+			return err
+		}
+		if err := validatePositiveSamples("guarded TCP", e.Guarded.TCP, repeatedSamples); err != nil {
+			return err
+		}
+	}
 	if err := validateEnvironment("packet", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
-	if err := validateExactScope("packet scope", e.Scope, packetScope); err != nil {
+	if err := validateLegacyScope(e.Measurement, "packet scope", e.Scope, packetScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -318,7 +361,7 @@ func validateActivation(e activationEvidence) error {
 	if err := validateEnvironment("activation", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
-	if err := validateAgentMetadata("activation", e.KernelRelease, e.Scope, activationScope); err != nil {
+	if err := validateAgentMetadata("activation", e.KernelRelease, e.Measurement, e.Scope, activationScope); err != nil {
 		return err
 	}
 	if e.CgroupRoot != "/sys/fs/cgroup" {
@@ -346,7 +389,7 @@ func validateReconciliation(e reconciliationEvidence) error {
 	if err := validateEnvironment("reconciliation", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
-	if err := validateAgentMetadata("reconciliation", e.KernelRelease, e.Scope, reconciliationScope); err != nil {
+	if err := validateAgentMetadata("reconciliation", e.KernelRelease, e.Measurement, e.Scope, reconciliationScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -371,7 +414,7 @@ func validateEvent(e eventEvidence) error {
 	if err := validateEnvironment("event", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
-	if err := validateAgentMetadata("event", e.KernelRelease, e.Scope, eventScope); err != nil {
+	if err := validateAgentMetadata("event", e.KernelRelease, e.Measurement, e.Scope, eventScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -393,7 +436,7 @@ func validatePodStart(e podStartEvidence) error {
 	if err := validateEnvironment("Pod-start", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
-	if err := validateAgentMetadata("Pod-start", e.KernelRelease, e.Scope, podStartScope); err != nil {
+	if err := validateAgentMetadata("Pod-start", e.KernelRelease, e.Measurement, e.Scope, podStartScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -416,13 +459,13 @@ func validateRestart(e restartEvidence) error {
 		if len(e.RestartMS) != 0 || e.RestartP95 != 0 {
 			return errors.New("continuity evidence contains legacy restart-gap measurements")
 		}
-		return validateContinuity(e.KernelRelease, e.Scope, e.Subjects, e.Policies, e.Rules, e.Continuity, "SIGTERM")
+		return validateContinuity(e.KernelRelease, e.Measurement, e.Scope, e.Subjects, e.Policies, e.Rules, e.Continuity, "SIGTERM")
 	}
-	if e.SchemaVersion != 0 || len(e.Continuity) != 0 {
+	if e.Measurement != nil || e.SchemaVersion != 0 || len(e.Continuity) != 0 {
 		return errors.New("unsupported restart evidence version")
 	}
 
-	if err := validateAgentMetadata("restart", e.KernelRelease, e.Scope, restartScope); err != nil {
+	if err := validateAgentMetadata("restart", e.KernelRelease, e.Measurement, e.Scope, restartScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -442,13 +485,13 @@ func validateCrash(e crashEvidence) error {
 		if len(e.CrashGapMS) != 0 || e.CrashGapP95 != 0 || e.Samples != repeatedSamples {
 			return errors.New("invalid continuity evidence shape or legacy crash-gap measurements")
 		}
-		return validateContinuity(e.KernelRelease, e.Scope, e.Subjects, e.Policies, e.Rules, e.Continuity, "SIGKILL")
+		return validateContinuity(e.KernelRelease, e.Measurement, e.Scope, e.Subjects, e.Policies, e.Rules, e.Continuity, "SIGKILL")
 	}
-	if e.SchemaVersion != 0 || len(e.Continuity) != 0 {
+	if e.Measurement != nil || e.SchemaVersion != 0 || len(e.Continuity) != 0 {
 		return errors.New("unsupported crash evidence version")
 	}
 
-	if err := validateAgentMetadata("crash", e.KernelRelease, e.Scope, crashScope); err != nil {
+	if err := validateAgentMetadata("crash", e.KernelRelease, e.Measurement, e.Scope, crashScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -465,8 +508,8 @@ func validateCrash(e crashEvidence) error {
 
 // Legacy unversioned measurements remain verifiable as historical performance
 // data. Version 2 has a different fixture and must meet continuity invariants.
-func validateContinuity(kernel, scope string, subjects, policies, rules int, samples []restartproof.Sample, mode string) error {
-	if err := validateAgentMetadata("continuity", kernel, scope, restartproof.ContinuityScope); err != nil {
+func validateContinuity(kernel string, header *measurement.Header, scope string, subjects, policies, rules int, samples []restartproof.Sample, mode string) error {
+	if err := validateAgentMetadata("continuity", kernel, header, scope, restartproof.ContinuityScope); err != nil {
 		return err
 	}
 	if subjects != 1 || policies != 1 || rules != 2 {
@@ -479,7 +522,7 @@ func validateResource(e resourceEvidence) error {
 	if err := validateEnvironment("resource", e.RunID, e.TimestampUTC, e.GoVersion, e.GOOS, e.GOARCH, e.CPUs); err != nil {
 		return err
 	}
-	if err := validateAgentMetadata("resource", e.KernelRelease, e.Scope, resourceScope); err != nil {
+	if err := validateAgentMetadata("resource", e.KernelRelease, e.Measurement, e.Scope, resourceScope); err != nil {
 		return err
 	}
 	if err := validateFixture(e.Subjects, e.Policies, e.Rules); err != nil {
@@ -537,18 +580,11 @@ func validateEnvironment(name, runID, timestamp, goVersion, goos, goarch string,
 	return nil
 }
 
-func validateAgentMetadata(name, kernelRelease, scope, expectedScope string) error {
+func validateAgentMetadata(name, kernelRelease string, header *measurement.Header, scope, expectedScope string) error {
 	if err := validateNonEmpty(name+" kernel release", kernelRelease); err != nil {
 		return err
 	}
-	return validateExactScope(name+" scope", scope, expectedScope)
-}
-
-func validateExactScope(name, actual, expected string) error {
-	if actual != expected {
-		return fmt.Errorf("%s = %q, want the exact producer scope %q", name, actual, expected)
-	}
-	return nil
+	return validateLegacyScope(header, name+" scope", scope, expectedScope)
 }
 
 func validateNonEmpty(name, value string) error {

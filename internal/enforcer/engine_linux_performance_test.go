@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -15,14 +14,15 @@ import (
 	"os"
 	"runtime"
 	"sort"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/saadshabir/ZTAP/internal/flow"
+	"github.com/saadshabir/ZTAP/internal/measurement"
 	"github.com/saadshabir/ZTAP/internal/policy"
+	"github.com/saadshabir/ZTAP/internal/telemetry"
 )
 
 const (
@@ -35,79 +35,11 @@ const (
 	phase5FlowDuration      = 60 * time.Second
 )
 
-func phase5RunID(t *testing.T) string {
-	t.Helper()
-	runID := strings.TrimSpace(os.Getenv("ZTAP_PHASE5_RUN_ID"))
-	if runID == "" {
-		t.Fatal("ZTAP_PHASE5_RUN_ID is required for Phase 5 evidence")
-	}
-	return runID
-}
-
-type phase5ReferenceEvidence struct {
-	TimestampUTC     string                    `json:"timestamp_utc"`
-	RunID            string                    `json:"run_id"`
-	GoVersion        string                    `json:"go_version"`
-	GOOS             string                    `json:"goos"`
-	GOARCH           string                    `json:"goarch"`
-	CPUs             int                       `json:"cpus"`
-	Subjects         int                       `json:"subjects"`
-	Policies         int                       `json:"policies"`
-	Rules            int                       `json:"rules"`
-	ApplySamplesMS   []float64                 `json:"apply_samples_ms"`
-	ApplyP95MS       float64                   `json:"apply_p95_ms"`
-	ApplyBudgetMS    float64                   `json:"apply_budget_ms"`
-	KernelPathScope  string                    `json:"kernel_path_scope"`
-	MapMemory        []phase5MapMemoryEvidence `json:"map_memory"`
-	MapMemorySamples int                       `json:"map_memory_samples"`
-	MapMemoryHistory []phase5MapMemorySnapshot `json:"map_memory_history"`
-	MapMemoryStable  bool                      `json:"map_memory_stable"`
-}
-
-type phase5MapMemorySnapshot struct {
-	Stage string                    `json:"stage"`
-	Maps  []phase5MapMemoryEvidence `json:"maps"`
-}
-
-type phase5MapMemoryEvidence struct {
-	Name                    string `json:"name"`
-	Type                    string `json:"type"`
-	MaxEntries              uint32 `json:"max_entries"`
-	KeySize                 uint32 `json:"key_size"`
-	ValueSize               uint32 `json:"value_size"`
-	CapacityBounded         bool   `json:"capacity_bounded"`
-	CalculatedCapacityBytes uint64 `json:"calculated_capacity_bytes"`
-	ObservedMemlockBytes    uint64 `json:"observed_memlock_bytes"`
-	MemlockAvailable        bool   `json:"memlock_available"`
-}
-
-type phase5FlowEvidence struct {
-	TimestampUTC       string  `json:"timestamp_utc"`
-	RunID              string  `json:"run_id"`
-	GoVersion          string  `json:"go_version"`
-	GOOS               string  `json:"goos"`
-	GOARCH             string  `json:"goarch"`
-	CPUs               int     `json:"cpus"`
-	Subjects           int     `json:"subjects"`
-	Policies           int     `json:"policies"`
-	Rules              int     `json:"rules"`
-	RequestedRate      int     `json:"requested_decisions_per_second"`
-	TrafficPattern     string  `json:"traffic_pattern"`
-	DurationSeconds    float64 `json:"duration_seconds"`
-	Decisions          uint64  `json:"decisions"`
-	DeliveredEvents    uint64  `json:"delivered_events"`
-	RateLimitedEvents  uint64  `json:"rate_limited_events"`
-	RingFullEvents     uint64  `json:"ring_full_events"`
-	AccountingTotal    uint64  `json:"accounting_total"`
-	AccountingBalanced bool    `json:"accounting_balanced"`
-	Scope              string  `json:"scope"`
-}
-
 // TestPhase5ReferenceFixtureApply measures the direct instance-owned engine
 // apply path for the documented 250-subject/2,500-rule fixture. It is gated
 // behind an explicit environment variable because the test creates real
 // cgroups and loads eBPF programs. The complete performance evidence
-// still requires agent activation, packet, resource, fail-open, and flow-loss
+// still requires agent activation, packet, resource, continuity, and flow-loss
 // measurements outside this focused harness.
 func TestPhase5ReferenceFixtureApply(t *testing.T) {
 	if os.Getenv("ZTAP_PHASE5_PERFORMANCE") != "1" {
@@ -138,7 +70,7 @@ func TestPhase5ReferenceFixtureApply(t *testing.T) {
 	}
 	previousMapMemory := phase5MapMemory(t, engine)
 	mapMemorySamples := 1
-	mapMemoryHistory := []phase5MapMemorySnapshot{{Stage: "before_warmup", Maps: previousMapMemory}}
+	mapMemoryHistory := []measurement.MapMemorySnapshot{{Stage: "before_warmup", Maps: previousMapMemory}}
 
 	// Populate both policy slots before checking repeated-apply memory. The
 	// LPM trie allocates entries lazily, including on the first use of slot 0.
@@ -159,7 +91,7 @@ func TestPhase5ReferenceFixtureApply(t *testing.T) {
 	}
 	previousMapMemory = currentMapMemory
 	mapMemorySamples++
-	mapMemoryHistory = append(mapMemoryHistory, phase5MapMemorySnapshot{Stage: "after_warmup", Maps: currentMapMemory})
+	mapMemoryHistory = append(mapMemoryHistory, measurement.MapMemorySnapshot{Stage: "after_warmup", Maps: currentMapMemory})
 
 	samples := make([]time.Duration, 0, phase5ApplySamples)
 	for sample := 0; sample < phase5ApplySamples; sample++ {
@@ -179,31 +111,22 @@ func TestPhase5ReferenceFixtureApply(t *testing.T) {
 		}
 		previousMapMemory = currentMapMemory
 		mapMemorySamples++
-		mapMemoryHistory = append(mapMemoryHistory, phase5MapMemorySnapshot{Stage: fmt.Sprintf("after_apply_%d", sample+1), Maps: currentMapMemory})
+		mapMemoryHistory = append(mapMemoryHistory, measurement.MapMemorySnapshot{Stage: fmt.Sprintf("after_apply_%d", sample+1), Maps: currentMapMemory})
 	}
 
 	sortedSamples := append([]time.Duration(nil), samples...)
 	sort.Slice(sortedSamples, func(i, j int) bool { return sortedSamples[i] < sortedSamples[j] })
 	p95 := sortedSamples[len(sortedSamples)-1]
-	evidence := phase5ReferenceEvidence{
-		TimestampUTC:     time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:            phase5RunID(t),
-		GoVersion:        runtime.Version(),
-		GOOS:             runtime.GOOS,
-		GOARCH:           runtime.GOARCH,
-		CPUs:             runtime.NumCPU(),
-		Subjects:         len(policySet.Subjects),
-		Policies:         phase5ReferencePolicies,
-		Rules:            len(policySet.Rules),
-		ApplySamplesMS:   durationMilliseconds(samples),
-		ApplyP95MS:       float64(p95) / float64(time.Millisecond),
-		ApplyBudgetMS:    2000,
-		KernelPathScope:  "warm policy-changing engine apply after two warm-ups on pre-created cgroups with existing subject links and no inherited guard",
+	evidence := measurement.ReferenceEvidence{
+		Metadata:       measurement.Capture(t, "warm-changing-apply", "reference-v1", len(policySet.Subjects), phase5ReferencePolicies, len(policySet.Rules)),
+		ApplySamplesMS: durationMilliseconds(samples),
+		ApplyP95MS:     float64(p95) / float64(time.Millisecond),
+		ApplyBudgetMS:  2000,
+
 		MapMemory:        previousMapMemory,
 		MapMemorySamples: mapMemorySamples,
 		MapMemoryHistory: mapMemoryHistory,
-		MapMemoryStable:  true,
-	}
+		MapMemoryStable:  true}
 	if len(policySet.Subjects) != phase5ReferenceSubjects {
 		t.Fatalf("reference subjects = %d, want %d", len(policySet.Subjects), phase5ReferenceSubjects)
 	}
@@ -213,17 +136,18 @@ func TestPhase5ReferenceFixtureApply(t *testing.T) {
 	if p95 > 2*time.Second {
 		t.Fatalf("direct engine apply p95 = %s, want <= 2s", p95)
 	}
-	writePhase5ReferenceEvidence(t, evidence)
+	evidence.Guard = measureGuardedReference(t)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_PERFORMANCE_OUTPUT", evidence)
 }
 
-func phase5MapMemory(t *testing.T, engine *LinuxEngine) []phase5MapMemoryEvidence {
+func phase5MapMemory(t *testing.T, engine *LinuxEngine) []measurement.MapMemoryEvidence {
 	t.Helper()
 	names := make([]string, 0, len(engine.store.maps))
 	for name := range engine.store.maps {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	evidence := make([]phase5MapMemoryEvidence, 0, len(names))
+	evidence := make([]measurement.MapMemoryEvidence, 0, len(names))
 	for _, name := range names {
 		info, err := engine.store.maps[name].Info()
 		if err != nil {
@@ -236,7 +160,7 @@ func phase5MapMemory(t *testing.T, engine *LinuxEngine) []phase5MapMemoryEvidenc
 			t.Fatalf("calculate map %q capacity: %v", name, err)
 		}
 		memlock, available := info.Memlock()
-		evidence = append(evidence, phase5MapMemoryEvidence{
+		evidence = append(evidence, measurement.MapMemoryEvidence{
 			Name:                    name,
 			Type:                    info.Type.String(),
 			MaxEntries:              info.MaxEntries,
@@ -251,7 +175,7 @@ func phase5MapMemory(t *testing.T, engine *LinuxEngine) []phase5MapMemoryEvidenc
 	return evidence
 }
 
-func requireStablePhase5MapMemory(previous, current []phase5MapMemoryEvidence, compareMemlock bool) error {
+func requireStablePhase5MapMemory(previous, current []measurement.MapMemoryEvidence, compareMemlock bool) error {
 	if len(previous) != len(current) {
 		return fmt.Errorf("map count changed from %d to %d", len(previous), len(current))
 	}
@@ -329,6 +253,7 @@ func TestPhase5FlowAccounting(t *testing.T) {
 		t.Fatalf("create flow-accounting reader: %v", err)
 	}
 	defer reader.Close()
+	replay := make([]flow.RawFlowEvent, 0, 1024)
 	var delivered atomic.Uint64
 	var measuredEpoch atomic.Uint64
 	readerErrors := make(chan error, 1)
@@ -370,6 +295,9 @@ func TestPhase5FlowAccounting(t *testing.T) {
 				return
 			}
 			if matched {
+				if len(replay) < cap(replay) {
+					replay = append(replay, event)
+				}
 				delivered.Add(1)
 			}
 		}
@@ -436,18 +364,10 @@ func TestPhase5FlowAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("calculate flow accounting total: %v", err)
 	}
-	evidence := phase5FlowEvidence{
-		TimestampUTC:       time.Now().UTC().Format(time.RFC3339Nano),
-		RunID:              phase5RunID(t),
-		GoVersion:          runtime.Version(),
-		GOOS:               runtime.GOOS,
-		GOARCH:             runtime.GOARCH,
-		CPUs:               runtime.NumCPU(),
-		Subjects:           len(flowPolicy.Subjects),
-		Policies:           phase5ReferencePolicies,
-		Rules:              len(flowPolicy.Rules),
-		RequestedRate:      phase5FlowRate,
-		TrafficPattern:     "one alternating allowed/blocked UDP decision per millisecond",
+	evidence := measurement.FlowEvidence{
+		Metadata:      measurement.Capture(t, "flow-accounting", "reference-v1", len(flowPolicy.Subjects), phase5ReferencePolicies, len(flowPolicy.Rules)),
+		RequestedRate: phase5FlowRate,
+
 		DurationSeconds:    trafficDuration.Seconds(),
 		Decisions:          decisions,
 		DeliveredEvents:    deliveredEvents,
@@ -455,7 +375,6 @@ func TestPhase5FlowAccounting(t *testing.T) {
 		RingFullEvents:     ringFull,
 		AccountingTotal:    accountingTotal,
 		AccountingBalanced: decisions == accountingTotal,
-		Scope:              "full 250-subject/2,500-rule real-cgroup fixture with one selected subject generating alternating allowed/blocked UDP decisions",
 	}
 	minimumDecisions := uint64(phase5FlowRate * int(phase5FlowDuration/time.Second))
 	if decisions < minimumDecisions {
@@ -469,7 +388,11 @@ func TestPhase5FlowAccounting(t *testing.T) {
 		t.Fatalf("flow accounting mismatch: decisions=%d delivered=%d rate_limited=%d ring_full=%d",
 			decisions, deliveredEvents, rateLimited, ringFull)
 	}
-	writePhase5FlowEvidence(t, evidence)
+	if len(replay) != cap(replay) {
+		t.Fatal("insufficient records for export replay")
+	}
+	evidence.Replay = telemetry.MeasureReplay(t, replay, phase5ApplySamples)
+	measurement.Emit(t, writePhase5EvidenceFile, "ZTAP_PHASE5_FLOW_OUTPUT", evidence)
 }
 
 func phase5ReferencePolicySet(t *testing.T, root string, cgroupPaths map[uint64]string) policy.PolicySet {
@@ -525,32 +448,53 @@ func durationMilliseconds(values []time.Duration) []float64 {
 	return result
 }
 
-func writePhase5ReferenceEvidence(t *testing.T, evidence phase5ReferenceEvidence) {
+// Each pair uses the same candidate and a new pin tree. Fixture setup and
+// close are outside the boundary, opening the engine and applying are inside.
+func measureGuardedReference(t *testing.T) *measurement.GuardSamples {
 	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode reference performance evidence: %v", err)
+	samples := new(measurement.GuardSamples)
+	for i := 0; i < phase5ApplySamples; i++ {
+		root := createTestCgroup(t)
+		parent := createSubCgroup(t, root, "kubepods.slice")
+		bootstrap := createSubCgroup(t, parent, "agent.scope")
+		paths := make(map[uint64]string)
+		set := phase5ReferencePolicySet(t, parent, paths)
+		owners := make(map[uint64]WorkloadIdentity)
+		for id, path := range paths {
+			owners[id] = testCgroupOwner(t, path)
+			set.ClassifiedCgroups = append(set.ClassifiedCgroups, id)
+		}
+		candidate := Candidate{Policy: set, Owners: owners}
+		options := productionGuardTestOptions(t, parent, bootstrap, createEngineTestBPFFSRoot(t))
+		run := func() (ApplyResult, float64) {
+			start := time.Now()
+			engine, err := NewLinuxEngine(t.Context(), options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := engine.Apply(t.Context(), candidate)
+			ms := float64(time.Since(start)) / float64(time.Millisecond)
+			if err == nil && result.Disposition == Committed {
+				start = time.Now()
+				identical, applyErr := engine.Apply(t.Context(), candidate)
+				samples.Identical = append(samples.Identical, float64(time.Since(start))/float64(time.Millisecond))
+				if applyErr != nil || identical.Disposition != Unchanged || identical.Epoch != result.Epoch {
+					_ = engine.Close()
+					t.Fatalf("identical guarded apply: %+v %v", identical, applyErr)
+				}
+			}
+			if err = errors.Join(err, engine.Close()); err != nil {
+				t.Fatal(err)
+			}
+			return result, ms
+		}
+		cold, coldMS := run()
+		recovered, recoveryMS := run()
+		if cold.Disposition != Committed || cold.Epoch == 0 || recovered.Disposition != Unchanged || recovered.Epoch != cold.Epoch {
+			t.Fatalf("guarded install %+v recovery %+v", cold, recovered)
+		}
+		samples.Cold = append(samples.Cold, coldMS)
+		samples.Recovery = append(samples.Recovery, recoveryMS)
 	}
-	t.Logf("reference performance evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_PERFORMANCE_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote reference performance evidence to %s", output)
-}
-
-func writePhase5FlowEvidence(t *testing.T, evidence phase5FlowEvidence) {
-	t.Helper()
-	payload, err := json.MarshalIndent(evidence, "", "  ")
-	if err != nil {
-		t.Fatalf("encode flow performance evidence: %v", err)
-	}
-	t.Logf("flow performance evidence:\n%s", payload)
-	output := os.Getenv("ZTAP_PHASE5_FLOW_OUTPUT")
-	if output == "" {
-		return
-	}
-	writePhase5EvidenceFile(t, output, payload)
-	t.Logf("wrote flow performance evidence to %s", output)
+	return samples
 }

@@ -3,36 +3,20 @@ package flow
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"sync"
 	"time"
 )
 
-// subscriber wraps a flow event channel with close-once semantics.
-type subscriber struct {
-	id     uint64
-	ch     chan FlowEvent
-	onDrop func()
-	closed bool
-}
-
-// Monitor reads flow events and distributes them to subscribers.
+// Monitor owns a single reader session. A nil cancel means it has never
+// started. A nil subscriber map means the session is permanently closed.
 type Monitor struct {
-	mu            sync.RWMutex
-	running       bool
-	started       bool
-	stopped       bool
-	stopCh        chan struct{}
-	subscribers   map[uint64]*subscriber
-	nextSubID     uint64
-	reader        FlowReader // Platform-specific reader
-	readerErr     error
-	readerInvoked bool
-	readerStopped bool
-	readerDone    chan struct{}
-	readerCancel  context.CancelFunc
-	runGeneration uint64
-	onDiscard     func(int)
+	mu                 sync.RWMutex
+	reader             FlowReader
+	cancel             context.CancelFunc
+	done               chan struct{}
+	subscribers        map[chan FlowEvent]func()
+	readerErr, stopErr error
+	onDiscard          func(int)
 }
 
 // SetDiscardObserver reports buffered raw records discarded when stopping.
@@ -52,8 +36,8 @@ type FlowReader interface {
 // NewMonitor creates a new flow monitor with the given reader.
 func NewMonitor(reader FlowReader) *Monitor {
 	return &Monitor{
-		stopCh:      make(chan struct{}),
-		subscribers: make(map[uint64]*subscriber),
+		done:        make(chan struct{}),
+		subscribers: make(map[chan FlowEvent]func()),
 		reader:      reader,
 	}
 }
@@ -69,150 +53,50 @@ func (m *Monitor) Start(ctx context.Context) error {
 	if m.reader == nil {
 		return errors.New("flow monitor reader is nil")
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancel != nil || m.subscribers == nil {
+		return errors.New("flow monitor already started or stopped")
+	}
 	if !m.reader.Available() {
 		return errors.New("flow monitor reader is unavailable")
 	}
-	for {
-		m.mu.Lock()
-		if err := ctx.Err(); err != nil {
-			m.mu.Unlock()
-			return err
-		}
-		if m.running {
-			m.mu.Unlock()
-			return nil
-		}
-		if previousDone := m.readerDone; previousDone != nil {
-			select {
-			case <-previousDone:
-				m.readerDone = nil
-			default:
-				m.mu.Unlock()
-				<-previousDone
-				continue
-			}
-		}
-		break
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	m.running = true
-	m.started = true
-	m.stopped = false
-	m.readerErr = nil
-	m.readerInvoked = false
-	m.readerStopped = false
-	m.runGeneration++
-	runGeneration := m.runGeneration
-	readerDone := make(chan struct{})
-	m.readerDone = readerDone
-	readerCtx, readerCancel := context.WithCancel(ctx)
-	m.readerCancel = readerCancel
-	// Capture stopCh under lock to avoid race with Stop()
-	stopCh := m.stopCh
-	m.mu.Unlock()
-
-	// Create channel for raw events from reader
-	rawEvents := make(chan RawFlowEvent, 1000)
-
-	// Get boot time for timestamp conversion
-	bootTime := getBootTime()
-
-	// Start the platform-specific reader
+	ctx, m.cancel = context.WithCancel(ctx)
+	raw := make(chan RawFlowEvent, 1000)
 	go func() {
-		defer close(readerDone)
-		defer readerCancel()
-		m.mu.Lock()
-		// Stop may win the race after Start returned but before this goroutine
-		// entered the reader. Do not invoke a reader after ownership ended.
-		if readerCtx.Err() != nil || !m.running || m.readerStopped || m.stopCh != stopCh || m.runGeneration != runGeneration {
-			m.mu.Unlock()
-			close(rawEvents)
+		defer close(raw)
+		if ctx.Err() != nil {
 			return
 		}
-		m.readerInvoked = true
-		m.mu.Unlock()
-
-		err := m.reader.Start(readerCtx, rawEvents)
+		err := m.reader.Start(ctx, raw)
 		m.mu.Lock()
-		if m.readerDone == readerDone {
-			m.readerCancel = nil
-		}
-		if err != nil && readerCtx.Err() == nil && m.stopCh == stopCh && m.runGeneration == runGeneration {
+		if ctx.Err() == nil {
 			m.readerErr = err
 		}
 		m.mu.Unlock()
-		close(rawEvents)
 	}()
-
-	// Process events and distribute to subscribers
-	go m.processEvents(ctx, rawEvents, bootTime, stopCh, runGeneration)
-
-	slog.Default().Info("flow monitor started")
+	go m.processEvents(ctx, raw)
 	return nil
 }
 
-// Stop stops the flow monitor.
+// Stop joins both the reader and fan-out, including shutdown accounting.
 func (m *Monitor) Stop() error {
 	m.mu.Lock()
-	if !m.running {
-		m.stopped = true
+	if m.cancel == nil {
+		if m.subscribers != nil {
+			close(m.done)
+		}
 		m.closeSubscribersLocked()
-		shouldStopReader := m.started && !m.readerStopped && m.readerInvoked
-		readerDone := m.readerDone
-		readerCancel := m.readerCancel
-		m.readerCancel = nil
-		m.readerStopped = true
 		m.mu.Unlock()
-		var stopErr error
-		if readerCancel != nil {
-			readerCancel()
-		}
-		if shouldStopReader {
-			stopErr = m.reader.Stop()
-		}
-		if readerDone != nil {
-			<-readerDone
-		}
-		return stopErr
+		return nil
 	}
-	m.running = false
-	m.stopped = true
-
-	// Close stopCh to signal processEvents to exit
-	select {
-	case <-m.stopCh:
-		// Already closed
-	default:
-		close(m.stopCh)
-	}
-
-	// Close all subscriber channels under the lock
-	m.closeSubscribersLocked()
-
-	// Recreate stopCh for potential restart
-	m.stopCh = make(chan struct{})
-	shouldStopReader := m.readerInvoked
-	readerDone := m.readerDone
-	readerCancel := m.readerCancel
-	m.readerCancel = nil
-	m.readerStopped = true
+	m.cancel()
 	m.mu.Unlock()
-
-	var stopErr error
-	if readerCancel != nil {
-		readerCancel()
-	}
-	if shouldStopReader {
-		stopErr = m.reader.Stop()
-	}
-	if readerDone != nil {
-		<-readerDone
-	}
-	if stopErr != nil {
-		return stopErr
-	}
-
-	slog.Default().Info("flow monitor stopped")
-	return nil
+	<-m.done
+	return m.stopErr
 }
 
 // Err reports a terminal reader error after the monitor's subscriptions have
@@ -236,117 +120,73 @@ func (m *Monitor) SubscribeBeforeStart(ctx context.Context) <-chan FlowEvent {
 // runs during fan-out and must return immediately.
 func (m *Monitor) SubscribeWithDrops(ctx context.Context, allowBeforeStart bool, onDrop func()) <-chan FlowEvent {
 	ch := make(chan FlowEvent, 100)
-	if ctx == nil {
-		// A nil context cannot express cancellation. Do not create an
-		// uncancellable subscriber or start a goroutine that would panic on
-		// ctx.Done(); an invalid subscription is represented by a closed channel.
-		close(ch)
-		return ch
-	}
-
 	m.mu.Lock()
-	if !m.running && (!allowBeforeStart || m.started || m.stopped) {
-		m.mu.Unlock()
+	defer m.mu.Unlock()
+	if ctx == nil || ctx.Err() != nil || m.subscribers == nil || (!allowBeforeStart && m.cancel == nil) {
 		close(ch)
 		return ch
 	}
-	m.nextSubID++
-	sub := &subscriber{id: m.nextSubID, ch: ch, onDrop: onDrop}
-	m.subscribers[sub.id] = sub
-	m.mu.Unlock()
-
-	// A context without a Done channel is intentionally non-cancellable. The
-	// monitor lifecycle still closes this subscription on Stop, so no watcher
-	// goroutine is needed for the common context.Background() case.
-	done := ctx.Done()
-	if done == nil {
-		return ch
-	}
-
-	// Handle context cancellation.
-	go func() {
-		<-done
-		m.mu.Lock()
-		defer m.mu.Unlock()
-
-		// Remove this subscriber and close the channel if not already closed.
-		if tracked, ok := m.subscribers[sub.id]; ok {
-			delete(m.subscribers, sub.id)
-			if !tracked.closed {
-				tracked.closed = true
-				close(tracked.ch)
-			}
-		}
-	}()
-
-	return ch
-}
-
-// processEvents converts raw events and distributes to subscribers.
-func (m *Monitor) processEvents(ctx context.Context, rawEvents <-chan RawFlowEvent, bootTime time.Time, stopCh <-chan struct{}, runGeneration uint64) {
-	discarded := 0
-	if m.onDiscard != nil {
-		defer func() {
-			for range rawEvents {
-				discarded++
-			}
-			if discarded > 0 {
-				m.onDiscard(discarded)
+	m.subscribers[ch] = onDrop
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-m.done:
+				return
+			case <-ctx.Done():
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				if _, ok := m.subscribers[ch]; ok {
+					delete(m.subscribers, ch)
+					close(ch)
+				}
 			}
 		}()
 	}
+	return ch
+}
+
+func (m *Monitor) processEvents(ctx context.Context, raw <-chan RawFlowEvent) {
+	defer close(m.done)
+	boot := getBootTime()
+	discarded := 0
+loop:
 	for {
 		select {
-		case <-stopCh:
-			return
 		case <-ctx.Done():
-			// Context cancellation is an external shutdown request, not a
-			// terminal reader error. Route it through the same lifecycle path
-			// as an explicit Stop so subscribers are closed and a later Start
-			// cannot inherit a run that only exists in the monitor's state.
-			if err := m.Stop(); err != nil {
-				slog.Default().Warn("flow monitor stopped with reader error", "error", err)
-			}
-			return
-		case raw, ok := <-rawEvents:
+			break loop
+		case record, ok := <-raw:
 			if !ok {
-				m.mu.Lock()
-				// A stopped monitor can be restarted before the old reader
-				// goroutine has finished unwinding. Do not let that stale
-				// goroutine close subscribers or change the new run's state.
-				if m.stopCh == stopCh && m.runGeneration == runGeneration {
-					m.running = false
-					m.stopped = true
-					m.closeSubscribersLocked()
-				}
-				m.mu.Unlock()
-				return
+				break loop
 			}
-
-			event := observeFlowEvent(raw, bootTime, time.Now(), uptimeNsFunc())
-
-			// Keep the generation check and non-blocking
-			// broadcast under one lock. A stale processor from a previous
-			// run must not deliver into the replacement run after Stop/start.
-			m.mu.Lock()
-			if !m.running || m.stopCh != stopCh || m.runGeneration != runGeneration {
-				m.mu.Unlock()
+			event := observeFlowEvent(record, boot, time.Now(), uptimeNsFunc())
+			m.mu.RLock()
+			if ctx.Err() != nil {
+				m.mu.RUnlock()
 				discarded++
-				return
+				break loop
 			}
-			for _, sub := range m.subscribers {
-				if !sub.closed {
-					select {
-					case sub.ch <- event:
-					default:
-						if sub.onDrop != nil {
-							sub.onDrop()
-						}
+			for ch, drop := range m.subscribers {
+				select {
+				case ch <- event:
+				default:
+					if drop != nil {
+						drop()
 					}
 				}
 			}
-			m.mu.Unlock()
+			m.mu.RUnlock()
 		}
+	}
+	m.mu.Lock()
+	m.cancel()
+	m.closeSubscribersLocked()
+	m.mu.Unlock()
+	m.stopErr = m.reader.Stop()
+	for range raw {
+		discarded++
+	}
+	if discarded > 0 && m.onDiscard != nil {
+		m.onDiscard(discarded)
 	}
 }
 
@@ -363,13 +203,10 @@ func observeFlowEvent(raw RawFlowEvent, bootTime, observedAt time.Time, observed
 }
 
 func (m *Monitor) closeSubscribersLocked() {
-	for _, sub := range m.subscribers {
-		if !sub.closed {
-			sub.closed = true
-			close(sub.ch)
-		}
+	for ch := range m.subscribers {
+		close(ch)
 	}
-	m.subscribers = make(map[uint64]*subscriber)
+	m.subscribers = nil
 }
 
 // getBootTime anchors records from readers without a per-record clock sample.

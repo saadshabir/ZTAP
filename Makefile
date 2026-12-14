@@ -25,7 +25,7 @@ PHASE5_EXPECTED_ENVIRONMENT_ARCH ?=
 PHASE5_HOSTED_EBPF_DIR ?=
 PHASE5_HOSTED_CAPABILITY_DIR ?=
 PHASE5_RUN_ID ?= $(if $(GITHUB_RUN_ID),github-$(GITHUB_RUN_ID)-$(GITHUB_SHA),local-$(shell date -u +%Y%m%dT%H%M%S)-$(shell printf '%s' "$$PPID"))
-PHASE5_VERIFY_FLAGS = $(if $(PHASE5_EXPECTED_RUN_ID),--run-id "$(PHASE5_EXPECTED_RUN_ID)") $(if $(PHASE5_ENVIRONMENT_FILE),--environment "$(PHASE5_ENVIRONMENT_FILE)") $(if $(PHASE5_EXPECTED_MIGRATION_RUN_ID),--migration-ci-run-id "$(PHASE5_EXPECTED_MIGRATION_RUN_ID)") $(if $(PHASE5_EXPECTED_COMMIT),--commit "$(PHASE5_EXPECTED_COMMIT)") $(if $(PHASE5_EXPECTED_REF),--ref "$(PHASE5_EXPECTED_REF)") $(if $(PHASE5_EXPECTED_WORKFLOW_RUN_ID),--workflow-run-id "$(PHASE5_EXPECTED_WORKFLOW_RUN_ID)") $(if $(PHASE5_EXPECTED_WORKFLOW_EVENT),--workflow-event "$(PHASE5_EXPECTED_WORKFLOW_EVENT)") $(if $(PHASE5_EXPECTED_WORKFLOW_PATH),--workflow-path "$(PHASE5_EXPECTED_WORKFLOW_PATH)") $(if $(PHASE5_EXPECTED_MIGRATION_BRANCH),--migration-ci-branch "$(PHASE5_EXPECTED_MIGRATION_BRANCH)") $(if $(PHASE5_EXPECTED_ENVIRONMENT_ARCH),--environment-arch "$(PHASE5_EXPECTED_ENVIRONMENT_ARCH)") $(if $(PHASE5_HOSTED_EBPF_DIR),--hosted-ebpf-dir "$(PHASE5_HOSTED_EBPF_DIR)") $(if $(PHASE5_HOSTED_CAPABILITY_DIR),--hosted-capability-dir "$(PHASE5_HOSTED_CAPABILITY_DIR)")
+PHASE5_VERIFY_FLAGS = $(if $(filter 1,$(PHASE5_REQUIRE_CURRENT)),--current) $(if $(PHASE5_EXPECTED_RUN_ID),--run-id "$(PHASE5_EXPECTED_RUN_ID)") $(if $(PHASE5_ENVIRONMENT_FILE),--environment "$(PHASE5_ENVIRONMENT_FILE)") $(if $(PHASE5_EXPECTED_MIGRATION_RUN_ID),--migration-ci-run-id "$(PHASE5_EXPECTED_MIGRATION_RUN_ID)") $(if $(PHASE5_EXPECTED_COMMIT),--commit "$(PHASE5_EXPECTED_COMMIT)") $(if $(PHASE5_EXPECTED_REF),--ref "$(PHASE5_EXPECTED_REF)") $(if $(PHASE5_EXPECTED_WORKFLOW_RUN_ID),--workflow-run-id "$(PHASE5_EXPECTED_WORKFLOW_RUN_ID)") $(if $(PHASE5_EXPECTED_WORKFLOW_EVENT),--workflow-event "$(PHASE5_EXPECTED_WORKFLOW_EVENT)") $(if $(PHASE5_EXPECTED_WORKFLOW_PATH),--workflow-path "$(PHASE5_EXPECTED_WORKFLOW_PATH)") $(if $(PHASE5_EXPECTED_MIGRATION_BRANCH),--migration-ci-branch "$(PHASE5_EXPECTED_MIGRATION_BRANCH)") $(if $(PHASE5_EXPECTED_ENVIRONMENT_ARCH),--environment-arch "$(PHASE5_EXPECTED_ENVIRONMENT_ARCH)") $(if $(PHASE5_HOSTED_EBPF_DIR),--hosted-ebpf-dir "$(PHASE5_HOSTED_EBPF_DIR)") $(if $(PHASE5_HOSTED_CAPABILITY_DIR),--hosted-capability-dir "$(PHASE5_HOSTED_CAPABILITY_DIR)")
 
 BIN_DIR := $(CURDIR)/bin
 TOOLS_DIR := $(BIN_DIR)/tools
@@ -99,8 +99,8 @@ check-generated:
 
 integration:
 	@test "$$($(GO) env GOOS)" = linux || { printf '%s\n' 'integration requires Linux'; exit 2; }
-	GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) vet -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/...
-	GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) test -race -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/...
+	GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) vet -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/...
+	GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) test -race -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/...
 
 performance:
 	@test "$$($(GO) env GOOS)" = linux || { printf '%s\n' 'performance requires Linux'; exit 2; }
@@ -118,12 +118,12 @@ performance:
 		"$(CURDIR)/dist/phase5-agent-crash.json" \
 		"$(CURDIR)/dist/phase5-agent-resource.json" \
 		"$(CURDIR)/dist/phase5-agent-reconcile.json"
-	GOMAXPROCS=2 GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" ZTAP_PHASE5_PERFORMANCE=1 ZTAP_PHASE5_RUN_ID="$(PHASE5_RUN_ID)" \
+	GOMAXPROCS=2 GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" ZTAP_PHASE5_REVISION="$(COMMIT)" ZTAP_PHASE5_PERFORMANCE=1 ZTAP_PHASE5_RUN_ID="$(PHASE5_RUN_ID)" \
 	ZTAP_PHASE5_PERFORMANCE_OUTPUT="$(CURDIR)/dist/phase5-performance.json" \
 	ZTAP_PHASE5_FLOW_OUTPUT="$(CURDIR)/dist/phase5-flow.json" \
 	ZTAP_PHASE5_PACKET_OUTPUT="$(CURDIR)/dist/phase5-packet.json" \
 	$(GO) test -count=1 -tags=integration -run '^TestPhase5(ReferenceFixtureApply|FlowAccounting|PacketAndTCPPerformance)$$' -timeout=10m -v ./internal/enforcer
-	GOMAXPROCS=2 GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" ZTAP_PHASE5_PERFORMANCE=1 ZTAP_PHASE5_RUN_ID="$(PHASE5_RUN_ID)" \
+	GOMAXPROCS=2 GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" ZTAP_PHASE5_REVISION="$(COMMIT)" ZTAP_PHASE5_PERFORMANCE=1 ZTAP_PHASE5_RUN_ID="$(PHASE5_RUN_ID)" \
 	ZTAP_PHASE5_AGENT_OUTPUT="$(CURDIR)/dist/phase5-agent.json" \
 	ZTAP_PHASE5_AGENT_EVENT_OUTPUT="$(CURDIR)/dist/phase5-agent-event.json" \
 	ZTAP_PHASE5_AGENT_POD_START_OUTPUT="$(CURDIR)/dist/phase5-agent-pod-start.json" \

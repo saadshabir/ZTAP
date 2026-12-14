@@ -87,7 +87,7 @@ func readNativeFlowTelemetry(ctx context.Context, options Options, history *flow
 
 	decodeLosses := metrics.Losses.WithLabelValues("decode")
 	readerLosses := metrics.Losses.WithLabelValues("reader_full")
-	reader, err := openObservedPinnedFlowReader(options.BPFFSRoot, func(stage string) {
+	reader, err := OpenPinnedFlowReader(options.BPFFSRoot, func(stage string) {
 		if stage == "decode" {
 			decodeLosses.Inc()
 		} else {
@@ -107,9 +107,9 @@ func readNativeFlowTelemetry(ctx context.Context, options Options, history *flow
 	// Let the monitor close this subscription so already queued records can
 	// reach the exporter even after the agent starts shutting down.
 	events := monitor.SubscribeWithDrops(context.WithoutCancel(readCtx), true, exportDrops.Inc)
-	defer func() { resultErr = errors.Join(resultErr, monitor.Stop(), reader.Stop()) }()
+	defer func() { resultErr = errors.Join(resultErr, monitor.Stop()) }()
 	if err := monitor.Start(readCtx); err != nil {
-		return err
+		return errors.Join(err, reader.Stop())
 	}
 	metrics.ReaderActive.Set(1)
 	defer metrics.ReaderActive.Set(0)

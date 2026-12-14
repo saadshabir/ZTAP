@@ -16,6 +16,10 @@ import (
 )
 
 func verifyHostedEvidence(ebpfDirectory, capabilityDirectory string) error {
+	return verifyHostedBundle(ebpfDirectory, capabilityDirectory, "")
+}
+
+func verifyHostedBundle(ebpfDirectory, capabilityDirectory, revision string) error {
 	ebpfTests, err := findHostedEvidenceFile(ebpfDirectory, "ebpf-engine-tests.txt")
 	if err != nil {
 		return err
@@ -44,7 +48,7 @@ func verifyHostedEvidence(ebpfDirectory, capabilityDirectory string) error {
 	if err := requireHostedExactLine(ebpfTests, "ebpf_engine_runtime_gate=passed"); err != nil {
 		return err
 	}
-	if err := requireHostedExactLine(capabilitySmoke, "capability-only DaemonSet attached and enforced the smoke policy"); err != nil {
+	if err := verifySmokeMarker(capabilitySmoke, revision != ""); err != nil {
 		return err
 	}
 	if err := requireHostedExactLine(capabilitySmoke, "kindnet_networkpolicy_controller=disabled"); err != nil {
@@ -80,10 +84,10 @@ func verifyHostedEvidence(ebpfDirectory, capabilityDirectory string) error {
 	if err := validateHostedResourceEvidence(resource); err != nil {
 		return err
 	}
-	if err := validateHostedRollingEvidence(rolling); err != nil {
-		return err
+	if revision != "" {
+		return verifyRestartEvidence(rolling, revision)
 	}
-	return nil
+	return validateHostedRollingEvidence(rolling)
 }
 
 type hostedFlowRecord struct {

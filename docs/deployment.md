@@ -146,11 +146,13 @@ Use the same context you checked.
 kubectl --context YOUR_CONTEXT apply -f ztap-agent.yaml
 kubectl --context YOUR_CONTEXT -n ztap-system rollout status daemonset/ztap-node-init --timeout=5m
 kubectl --context YOUR_CONTEXT -n ztap-system rollout status daemonset/ztap-agent --timeout=5m
-kubectl --context YOUR_CONTEXT -n ztap-system get pods -l app=ztap-agent -o wide
+./bin/ztap preflight cluster --context YOUR_CONTEXT --verify-coverage
 ```
 
-Compare both Pod lists with the intended Linux nodes by node name. The
-initializer tolerates all taints. The agent explicitly tolerates control-plane
+The coverage check requires exactly one Ready, running, non-terminating
+Pod owned by each installed DaemonSet on every node labeled
+`kubernetes.io/os=linux`. Run it again after upgrades and node additions.
+The initializer tolerates all taints. The agent explicitly tolerates control-plane
 and master NoSchedule taints, so a custom taint can leave a node with only
 the initializer even when both rollouts succeed.
 
@@ -231,7 +233,7 @@ manifest, and check both rollouts.
 kubectl --context YOUR_CONTEXT apply -f ztap-agent.yaml
 kubectl --context YOUR_CONTEXT -n ztap-system rollout status daemonset/ztap-node-init --timeout=5m
 kubectl --context YOUR_CONTEXT -n ztap-system rollout status daemonset/ztap-agent --timeout=5m
-kubectl --context YOUR_CONTEXT -n ztap-system get pods -l app=ztap-agent -o wide
+./bin/ztap preflight cluster --context YOUR_CONTEXT --verify-coverage
 ```
 
 The rolling update uses `maxUnavailable: 1` and `maxSurge: 0`. Normal exit,

@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/saadshabir/ZTAP/internal/measurement"
 )
 
 func main() {
@@ -27,7 +29,7 @@ func main() {
 	expectedRunID := flag.String("run-id", "", "expected run ID shared by the Phase 5 artifacts")
 	environmentPath := flag.String("environment", "", "optional phase5-environment.txt path to validate")
 	expectedMigrationRunID := flag.String("migration-ci-run-id", "", "expected trusted Migration CI workflow run ID")
-	expectedCommit := flag.String("commit", "", "expected source commit recorded in the environment file")
+	expectedCommit := flag.String("commit", "", "expected source commit for measurements, environment and executable evidence")
 	expectedRef := flag.String("ref", "", "expected workflow ref recorded in the environment file")
 	expectedWorkflowRunID := flag.String("workflow-run-id", "", "expected workflow run ID recorded in the environment file")
 	expectedWorkflowEvent := flag.String("workflow-event", "", "expected workflow event recorded in the environment file")
@@ -37,24 +39,23 @@ func main() {
 	hostedEBPFDirectory := flag.String("hosted-ebpf-dir", "", "optional directory containing trusted hosted eBPF evidence")
 	hostedCapabilityDirectory := flag.String("hosted-capability-dir", "", "optional directory containing trusted hosted capability-agent evidence")
 	restartDirectory := flag.String("restart-dir", "", "verify only a version-2 deployed restart, guard, and uninstall evidence bundle")
+	current := flag.Bool("current", false, "require versioned measurements and, when supplied, previous-binary hosted evidence")
 	flag.Parse()
+	if *current && !revisionPattern.MatchString(*expectedCommit) {
+		fmt.Fprintln(os.Stderr, "phase5verify: --current requires --commit with a full revision")
+		os.Exit(1)
+	}
 	if *restartDirectory != "" {
 		path := filepath.Join(*restartDirectory, "rolling-fail-open-evidence.txt")
-		values, err := hostedKeyValues(path)
-		if err == nil {
-			err = requireHostedValue(values, path, "schema_version", "2")
-		}
-		if err == nil {
-			err = validateHostedContinuityRolling(values, path)
-		}
-		if err != nil {
+		if err := verifyRestartEvidence(path, *expectedCommit); err != nil {
 			fmt.Fprintf(os.Stderr, "phase5verify: restart evidence: %v\n", err)
 			os.Exit(1)
 		}
 		fmt.Printf("validated restart evidence in %s\n", *restartDirectory)
 		return
 	}
-	if err := verifyDirectory(*directory, *expectedRunID); err != nil {
+	revision, err := verifyMeasurements(*directory, *expectedRunID, *expectedCommit, *current)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "phase5verify: %v\n", err)
 		os.Exit(1)
 	}
@@ -78,7 +79,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "phase5verify: hosted eBPF and capability-agent directories must be supplied together")
 			os.Exit(1)
 		}
-		if err := verifyHostedEvidence(*hostedEBPFDirectory, *hostedCapabilityDirectory); err != nil {
+		if err := verifyHostedBundle(*hostedEBPFDirectory, *hostedCapabilityDirectory, revision); err != nil {
 			fmt.Fprintf(os.Stderr, "phase5verify: hosted evidence: %v\n", err)
 			os.Exit(1)
 		}
@@ -87,83 +88,47 @@ func main() {
 }
 
 func verifyDirectory(directory, expectedRunID string) error {
-	if err := validatePhase5JSONDirectory(directory); err != nil {
-		return err
-	}
-	type evidenceCheck struct {
-		name string
-		out  any
-	}
-	checks := make([]evidenceCheck, 0, len(phase5JSONArtifactSpecs))
-	for _, spec := range phase5JSONArtifactSpecs {
-		checks = append(checks, evidenceCheck{name: spec.name, out: spec.newOutput()})
-	}
-	for _, check := range checks {
-		if err := readEvidence(filepath.Join(directory, check.name), check.out); err != nil {
-			return err
-		}
-	}
+	_, err := verifyMeasurements(directory, expectedRunID, "", false)
+	return err
+}
 
-	if err := validateReference(*checks[0].out.(*referenceEvidence)); err != nil {
-		return fmt.Errorf("phase5-performance.json: %w", err)
+// The validated header determines which hosted evidence belongs to this run,
+// even when --current and --commit were omitted. Legacy records have no revision.
+func verifyMeasurements(directory, expectedRunID, commit string, current bool) (string, error) {
+	if err := validatePhase5JSONDirectory(directory); err != nil {
+		return "", err
 	}
-	if err := validateFlow(*checks[1].out.(*flowEvidence)); err != nil {
-		return fmt.Errorf("phase5-flow.json: %w", err)
+	var environments []phase5EvidenceEnvironment
+	var kernels []phase5AgentProvenance
+	var headers []*measurement.Header
+	for _, spec := range phase5JSONArtifactSpecs {
+		m, kernel, err := spec.read(filepath.Join(directory, spec.name))
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", spec.name, err)
+		}
+		environments = append(environments, phase5EvidenceEnvironment{Artifact: spec.name, RunID: m.RunID, GoVersion: m.GoVersion, GOOS: m.GOOS, GOARCH: m.GOARCH, CPUs: m.CPUs})
+		if kernel != "" {
+			kernels = append(kernels, phase5AgentProvenance{Artifact: spec.name, KernelRelease: kernel})
+		}
+		headers = append(headers, m.Measurement)
 	}
-	if err := validatePacket(*checks[2].out.(*packetEvidence)); err != nil {
-		return fmt.Errorf("phase5-packet.json: %w", err)
+	revision, err := validateHeaders(commit, headers...)
+	if err != nil {
+		return "", err
 	}
-	if err := validateActivation(*checks[3].out.(*activationEvidence)); err != nil {
-		return fmt.Errorf("phase5-agent.json: %w", err)
+	if current && revision == "" {
+		return "", errors.New("expected current measurement headers")
 	}
-	if err := validateReconciliation(*checks[4].out.(*reconciliationEvidence)); err != nil {
-		return fmt.Errorf("phase5-agent-reconcile.json: %w", err)
+	if err := validateEvidenceSetEnvironment(environments...); err != nil {
+		return "", fmt.Errorf("evidence environment: %w", err)
 	}
-	if err := validateEvent(*checks[5].out.(*eventEvidence)); err != nil {
-		return fmt.Errorf("phase5-agent-event.json: %w", err)
+	if actual := environments[0].RunID; strings.TrimSpace(expectedRunID) != "" && actual != expectedRunID {
+		return "", fmt.Errorf("evidence run ID %q does not match expected run ID %q", actual, expectedRunID)
 	}
-	if err := validatePodStart(*checks[6].out.(*podStartEvidence)); err != nil {
-		return fmt.Errorf("phase5-agent-pod-start.json: %w", err)
+	if err := validateAgentKernelReleases(kernels...); err != nil {
+		return "", err
 	}
-	if err := validateRestart(*checks[7].out.(*restartEvidence)); err != nil {
-		return fmt.Errorf("phase5-agent-restart.json: %w", err)
-	}
-	if err := validateCrash(*checks[8].out.(*crashEvidence)); err != nil {
-		return fmt.Errorf("phase5-agent-crash.json: %w", err)
-	}
-	if err := validateResource(*checks[9].out.(*resourceEvidence)); err != nil {
-		return fmt.Errorf("phase5-agent-resource.json: %w", err)
-	}
-	if err := validateEvidenceSetEnvironment(
-		phase5EvidenceEnvironmentFromReference("phase5-performance.json", *checks[0].out.(*referenceEvidence)),
-		phase5EvidenceEnvironmentFromFlow("phase5-flow.json", *checks[1].out.(*flowEvidence)),
-		phase5EvidenceEnvironmentFromPacket("phase5-packet.json", *checks[2].out.(*packetEvidence)),
-		phase5EvidenceEnvironmentFromActivation("phase5-agent.json", *checks[3].out.(*activationEvidence)),
-		phase5EvidenceEnvironmentFromReconciliation("phase5-agent-reconcile.json", *checks[4].out.(*reconciliationEvidence)),
-		phase5EvidenceEnvironmentFromEvent("phase5-agent-event.json", *checks[5].out.(*eventEvidence)),
-		phase5EvidenceEnvironmentFromPodStart("phase5-agent-pod-start.json", *checks[6].out.(*podStartEvidence)),
-		phase5EvidenceEnvironmentFromRestart("phase5-agent-restart.json", *checks[7].out.(*restartEvidence)),
-		phase5EvidenceEnvironmentFromCrash("phase5-agent-crash.json", *checks[8].out.(*crashEvidence)),
-		phase5EvidenceEnvironmentFromResource("phase5-agent-resource.json", *checks[9].out.(*resourceEvidence)),
-	); err != nil {
-		return fmt.Errorf("evidence environment: %w", err)
-	}
-	actualRunID := checks[0].out.(*referenceEvidence).RunID
-	if strings.TrimSpace(expectedRunID) != "" && actualRunID != expectedRunID {
-		return fmt.Errorf("evidence run ID %q does not match expected run ID %q", actualRunID, expectedRunID)
-	}
-	if err := validateAgentKernelReleases(
-		phase5AgentProvenance{Artifact: "phase5-agent.json", KernelRelease: checks[3].out.(*activationEvidence).KernelRelease},
-		phase5AgentProvenance{Artifact: "phase5-agent-reconcile.json", KernelRelease: checks[4].out.(*reconciliationEvidence).KernelRelease},
-		phase5AgentProvenance{Artifact: "phase5-agent-event.json", KernelRelease: checks[5].out.(*eventEvidence).KernelRelease},
-		phase5AgentProvenance{Artifact: "phase5-agent-pod-start.json", KernelRelease: checks[6].out.(*podStartEvidence).KernelRelease},
-		phase5AgentProvenance{Artifact: "phase5-agent-restart.json", KernelRelease: checks[7].out.(*restartEvidence).KernelRelease},
-		phase5AgentProvenance{Artifact: "phase5-agent-crash.json", KernelRelease: checks[8].out.(*crashEvidence).KernelRelease},
-		phase5AgentProvenance{Artifact: "phase5-agent-resource.json", KernelRelease: checks[9].out.(*resourceEvidence).KernelRelease},
-	); err != nil {
-		return fmt.Errorf("agent provenance: %w", err)
-	}
-	return nil
+	return revision, nil
 }
 
 func validatePhase5JSONDirectory(directory string) error {
@@ -228,46 +193,6 @@ func validatePhase5JSONDirectory(directory string) error {
 		}
 	}
 	return nil
-}
-
-func phase5EvidenceEnvironmentFromReference(artifact string, evidence referenceEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromFlow(artifact string, evidence flowEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromPacket(artifact string, evidence packetEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromActivation(artifact string, evidence activationEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromReconciliation(artifact string, evidence reconciliationEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromEvent(artifact string, evidence eventEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromPodStart(artifact string, evidence podStartEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromRestart(artifact string, evidence restartEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromCrash(artifact string, evidence crashEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
-}
-
-func phase5EvidenceEnvironmentFromResource(artifact string, evidence resourceEvidence) phase5EvidenceEnvironment {
-	return phase5EvidenceEnvironment{Artifact: artifact, RunID: evidence.RunID, GoVersion: evidence.GoVersion, GOOS: evidence.GOOS, GOARCH: evidence.GOARCH, CPUs: evidence.CPUs}
 }
 
 func validateEvidenceSetEnvironment(entries ...phase5EvidenceEnvironment) error {
