@@ -6,6 +6,9 @@ identifies its own measured revisions. For a refactor, compare the same input,
 committed slot, policy epoch, owners, links and readiness before and after
 each failure. Record any intentional change to these observations separately.
 
+The [Phase 6 experiment](phase6.md) found a difference in descendant policy
+accounting. The supported engine retains both parent and subject links.
+
 ## State owners
 
 | State | Authority and lifetime |
