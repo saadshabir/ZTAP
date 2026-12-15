@@ -102,6 +102,19 @@ integration:
 	GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) vet -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/...
 	GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) test -race -tags=integration ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/...
 
+# Opt-in research fixture. Only the two compiled inputs enter the container.
+.PHONY: phase6
+phase6: check-generated
+	@set -eu; mkdir -p .cache; \
+		dir=$$(mktemp -d "$(CURDIR)/.cache/phase6.XXXXXXXX"); \
+		trap 'rm -f "$$dir/inherited.o" "$$dir/probe"; rmdir "$$dir"' EXIT; \
+		"$(BPF2GO_CC)" -O2 -g -target bpfel -c bpf/tests/phase6/inherited.c -o "$$dir/inherited.o"; \
+		GOOS=linux CGO_ENABLED=0 GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" \
+			$(GO) test -c -tags=integration,phase6 -o "$$dir/probe" ./internal/enforcer; \
+		docker run --rm --privileged --network none --cgroupns=private \
+			-v "$$dir:/trial:ro" busybox:1.36.1 sh -ec \
+			'mount -t bpf bpf /sys/fs/bpf; uname -rm; ZTAP_PHASE6_OBJECT=/trial/inherited.o /trial/probe -test.v -test.run "^TestPhase6Inherited$$" -test.timeout 120s'
+
 performance:
 	@test "$$($(GO) env GOOS)" = linux || { printf '%s\n' 'performance requires Linux'; exit 2; }
 	@if [ -L "$(CURDIR)/dist" ]; then printf '%s\n' 'performance evidence directory must not be a symlink' >&2; exit 1; fi
