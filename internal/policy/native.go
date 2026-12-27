@@ -172,7 +172,7 @@ func ValidateNativePolicy(policy *NativeNetworkPolicy) error {
 			return invalid(fmt.Sprintf("spec.ingress[%d].from", i), "must include at least one explicit peer")
 		}
 		if len(rule.Ports) == 0 {
-			return invalid(fmt.Sprintf("spec.ingress[%d].ports", i), "must include at least one explicit numeric port")
+			return invalid(fmt.Sprintf("spec.ingress[%d].ports", i), "must include at least one explicit numeric or named destination port")
 		}
 		for j, peer := range rule.From {
 			if err := validateNativePeer(peer); err != nil {
@@ -190,7 +190,7 @@ func ValidateNativePolicy(policy *NativeNetworkPolicy) error {
 			return invalid(fmt.Sprintf("spec.egress[%d].to", i), "must include at least one explicit peer")
 		}
 		if len(rule.Ports) == 0 {
-			return invalid(fmt.Sprintf("spec.egress[%d].ports", i), "must include at least one explicit numeric port")
+			return invalid(fmt.Sprintf("spec.egress[%d].ports", i), "must include at least one explicit numeric or named destination port")
 		}
 		for j, peer := range rule.To {
 			if err := validateNativePeer(peer); err != nil {
