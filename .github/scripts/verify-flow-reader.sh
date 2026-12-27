@@ -2,6 +2,7 @@
 set -euo pipefail
 (
 set -euo pipefail
+source .github/scripts/lib/deny-probe.sh
 agent_pods="$(kubectl -n ztap-system get pods -l app=ztap-agent -o json)"
 agent_pod="$(jq -r '
   [
@@ -24,6 +25,16 @@ kubectl -n ztap-system exec "$agent_pod" -- /ztap flows --output json --action b
   --bpffs-root=/host/sys/fs/bpf \
   > "$flow_output" 2> "$flow_error" &
 flow_pid=$!
+stop_reader() {
+  kill "$flow_pid" 2>/dev/null || true
+  wait "$flow_pid" 2>/dev/null || true
+}
+trap stop_reader EXIT
+# The three earlier smoke ports and all automatic continuity ports are
+# disjoint from this port. Poll the reader, never repeat the connection.
+source_port=18083
+expect_deny_timeout "$server_ip" "$source_port"
+printf 'flow_expected_src_port=%s\n' "$source_port"
 flow_seen=0
 for ((attempt = 0; attempt < 30; attempt++)); do
   if ! kill -0 "$flow_pid" 2>/dev/null; then
@@ -31,8 +42,7 @@ for ((attempt = 0; attempt < 30; attempt++)); do
     cat "$flow_error" >&2
     exit 1
   fi
-  kubectl -n ztap-smoke exec smoke-client -- wget -qO- -T 3 "http://$server_ip:8080/" >/dev/null 2>&1 || true
-  if jq -e -s --arg expected_src "$client_ip" --arg expected_dst "$server_ip" '
+  if jq -e -s --argjson expected_port "$source_port" --arg expected_src "$client_ip" --arg expected_dst "$server_ip" '
     any(.[];
       (.timestamp | type) == "string" and
       (.timestamp | length) > 0 and
@@ -49,7 +59,7 @@ for ((attempt = 0; attempt < 30; attempt++)); do
       (.src_ip | type) == "string" and
       .src_ip == $expected_src and
       (.src_port | type) == "number" and
-      (.src_port > 0) and
+      (.src_port == $expected_port) and
       (.src_port <= 65535) and
       ((.src_port | floor) == .src_port) and
       (.dst_ip | type) == "string" and
@@ -64,9 +74,9 @@ for ((attempt = 0; attempt < 30; attempt++)); do
   fi
   sleep 1
 done
-kill "$flow_pid" 2>/dev/null || true
-wait "$flow_pid" 2>/dev/null || true
 test "$flow_seen" -eq 1
+stop_reader
+trap - EXIT
 cat "$flow_output"
 printf '%s\n' 'flow_streaming=passed'
 ) 2>&1 | tee -a capability-agent-smoke.txt

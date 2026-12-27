@@ -46,9 +46,15 @@ filesystem is read-only.
 and mounts only the read-only cgroup hierarchy and `/run/ztap`. It authenticates
 the Node and local host-network Pod identities with the Kubernetes API and
 records the node socket namespace, supported cgroup parents, and verified
-IPv4 TCP API endpoints in an owner-only bootstrap file. With `--stay`, the
-initializer rechecks these facts every 30 seconds and atomically publishes
-each successful refresh. At startup the agent reads the latest verified peers
+IPv4 TCP API endpoints in an owner-only bootstrap file. It requests only
+host-network Pods assigned to its node, including Pending Pods. The agent
+continues to watch Pods cluster-wide for policy resolution.
+
+Each attempt has a one-minute context deadline for API and DNS operations.
+If initial publication fails, the initializer exits so kubelet can restart
+it. With `--stay`, it waits 30 seconds between completed attempts and
+atomically publishes each successful refresh. Later failures leave the last
+verified record in place. At startup the agent reads the latest verified peers
 and grants its exact container cgroup access to those API endpoints before
 classification. There is no namespace-wide workload bypass. For file- or
 web-hosted static Pods, the agent verifies the mirror and config hash against
@@ -161,9 +167,19 @@ kubectl --context YOUR_CONTEXT get nodes -l kubernetes.io/os=linux -o wide
 kubectl --context YOUR_CONTEXT -n ztap-system get pods -l 'app in (ztap-node-init,ztap-agent)' -o wide
 ```
 
-Check for an initializer and a Ready agent on each intended node, including
-newly added nodes. [Readiness](#health-and-metrics) means the agent applied
-a snapshot with no local quarantine. The agent can still be Ready while
+The initializer's exec probe requires the current container's PID 1 to have
+published successfully. Keep the image entry point and private PID namespace
+when customizing the manifest. A failed refresh leaves it Ready. To see
+the last successful publication time in UTC, choose the initializer Pod
+on the node of interest and run the following command.
+
+```sh
+kubectl --context YOUR_CONTEXT -n ztap-system exec INITIALIZER_POD -- /ztap node-init --check-ready
+```
+
+Check for a Ready initializer and a Ready agent on each intended node,
+including newly added nodes. Agent [readiness](#health-and-metrics) means
+the agent applied a snapshot with no local quarantine. The agent can still be Ready while
 the inherited guard blocks unclassified containers in unselected Pods.
 Check `ztap_unresolved_running_containers` for pending cgroup lookups and
 review the [bootstrap assumptions](architecture.md#node-coverage-and-bootstrap).
@@ -479,8 +495,10 @@ retain the committed policy when the controller is unavailable.
 Useful metrics include `ztap_agent_ready`, `ztap_agent_enforcing`,
 `ztap_enforced_cgroups`, `ztap_compiled_rules`, `ztap_quarantined_cgroups`,
 `ztap_unresolved_running_containers`, and `ztap_active_policy_epoch`.
-`ztap_pod_start_classification_delay_seconds` measures the time from observing
-a running container to installing its classification. Cgroups already classified
+`ztap_pod_start_classification_delay_seconds` measures time from the resolver's
+first observation of a running container through the controller's post-apply
+classification update. Synchronous cleanup can extend the measured interval
+past the kernel policy switch. Cgroups already classified
 when the agent restarts contribute no new sample.
 `ztap_active_enforcement_generation{generation="..."}` identifies the compatible
 program generation, and
@@ -488,7 +506,8 @@ program generation, and
 last successful apply separately from the recovered policy epoch.
 `ztap_policy_reconciliations_total` counts attempts with a `result` label of
 `success`, `rejected`, or `error`. `ztap_policy_reconcile_duration_seconds`
-measures compile-and-apply duration, excluding API list latency and debounce.
+includes snapshot construction, resolution, compilation and application.
+It excludes API list latency and debounce.
 
 For live reconciliations, `ztap_policy_reconciliation_dispositions_total`
 counts kernel outcomes separately. The `disposition` label and log field

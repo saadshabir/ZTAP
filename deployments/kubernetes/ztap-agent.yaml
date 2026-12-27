@@ -135,6 +135,11 @@ spec:
             - --cgroup-root=/host/sys/fs/cgroup
             - --run-dir=/run/ztap
             - --stay
+          readinessProbe:
+            exec:
+              command: ["/ztap", "node-init", "--check-ready"]
+            periodSeconds: 10
+            timeoutSeconds: 5
           env:
             - name: NODE_NAME
               valueFrom:

@@ -237,6 +237,7 @@ type nativeClassificationReport struct {
 }
 
 type nativeDiagnosticIdentity struct {
+	UID        string
 	Document   int
 	Namespace  string
 	Name       string
@@ -268,6 +269,7 @@ func (s *nativeDiagnosticLogState) logNew(options Options, operationID string, r
 	current := make(map[nativeDiagnosticIdentity]struct{}, len(rejected))
 	for _, diagnostic := range rejected {
 		key := nativeDiagnosticIdentity{
+			UID:        diagnostic.UID,
 			Document:   diagnostic.Document,
 			Namespace:  diagnostic.Namespace,
 			Name:       diagnostic.Name,
@@ -287,6 +289,7 @@ func (s *nativeDiagnosticLogState) logNew(options Options, operationID string, r
 			"document", diagnostic.Document,
 			"namespace", diagnostic.Namespace,
 			"name", diagnostic.Name,
+			"uid", diagnostic.UID,
 			"generation", diagnostic.Generation,
 			"field", diagnostic.Field,
 			"message", diagnostic.Message,

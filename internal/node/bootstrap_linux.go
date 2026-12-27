@@ -81,7 +81,7 @@ func initializeNodeBootstrap(ctx context.Context, client coreclient.CoreV1Interf
 	if err != nil {
 		return err
 	}
-	pods, err := client.Pods("").List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + nodeName})
+	pods, err := listBootstrapPods(ctx, client, nodeName)
 	if err != nil {
 		return err
 	}
@@ -173,6 +173,9 @@ func initializeNodeBootstrap(ctx context.Context, client coreclient.CoreV1Interf
 	}
 	if len(record.HostNetwork) > 16384 {
 		return errors.New("host-network bootstrap identity capacity exceeded")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return writeNodeBootstrap(runDir, record)
 }

@@ -1176,10 +1176,23 @@ func TestVerifyHostedEvidenceAcceptsReferenceBundle(t *testing.T) {
 		if err := os.CopyFS(dir, os.DirFS(source)); err != nil {
 			t.Fatal(err)
 		}
-		write(dir, "capability-agent-smoke.txt", strings.Replace(smokeEvidence,
-			"capability-only DaemonSet attached and enforced the smoke policy", "smoke_enforcement=passed", 1))
+		currentSmoke := strings.NewReplacer(
+			"capability-only DaemonSet attached and enforced the smoke policy", "smoke_enforcement=passed",
+			"packet_decisions_blocked_default_deny=1", "smoke_timeout_src_port=18080\npacket_decisions_blocked_baseline=2\npacket_decisions_blocked_default_deny=3",
+			"flow_expected_dst_port=8080", "flow_expected_dst_port=8080\nflow_expected_src_port=18083",
+			`"src_port":40000`, `"src_port":18083`,
+		).Replace(smokeEvidence)
+		write(dir, "capability-agent-smoke.txt", currentSmoke)
 		revision := strings.Repeat("a", 40)
-		if err := verifyHostedBundle(ebpfDirectory, dir, revision); err == nil {
+		sourceRun := hostedSource{revision, "12345", "2"}
+		currentEBPF := t.TempDir()
+		transcript := strings.Join([]string{
+			"ebpf_source_sha=" + revision, "ebpf_run_id=12345", "ebpf_run_attempt=2",
+			"restart_safe_persistence_gate=passed", "inherited_guard_feasibility_gate=passed",
+			"new_workload_guard_kernel_gate=passed", "ebpf_engine_runtime_gate=passed",
+		}, "\n") + "\n"
+		write(currentEBPF, "ebpf-engine-tests.txt", transcript)
+		if err := verifyHostedBundle(currentEBPF, dir, sourceRun); err == nil {
 			t.Fatal("accepted an image-only rollback")
 		}
 		upgrade := upgradeEvidence{Schema: 3, Original: "new", Compatible: "old", Rollback: true, Current: revision, Previous: previousAgentRevision}
@@ -1188,14 +1201,43 @@ func TestVerifyHostedEvidenceAcceptsReferenceBundle(t *testing.T) {
 			t.Fatal(err)
 		}
 		write(dir, "rolling-compatible-upgrade.json", string(payload))
-		if err := verifyHostedBundle(ebpfDirectory, dir, revision); err != nil {
+		if err := verifyHostedBundle(currentEBPF, dir, sourceRun); err != nil {
 			t.Fatalf("valid current hosted evidence rejected: %v", err)
 		}
-		if err := verifyHostedBundle(ebpfDirectory, dir, strings.Repeat("b", 40)); err == nil {
+		if err := verifyHostedBundle(currentEBPF, dir, hostedSource{strings.Repeat("b", 40), "12345", "2"}); err == nil {
 			t.Fatal("accepted a different candidate revision")
 		}
+		for _, change := range [][2]string{
+			{"ebpf_source_sha=" + revision, "ebpf_source_sha=" + strings.Repeat("b", 40)},
+			{"ebpf_run_id=12345", "ebpf_run_id=12346"},
+			{"ebpf_run_attempt=2", "ebpf_run_attempt=1"},
+			{"ebpf_run_attempt=2", "ebpf_run_attempt=2\nebpf_run_attempt=2"},
+			{"new_workload_guard_kernel_gate=passed", ""},
+		} {
+			path := write(currentEBPF, "ebpf-engine-tests.txt", strings.Replace(transcript, change[0], change[1], 1))
+			if verifyEBPFTranscript(path, sourceRun) == nil {
+				t.Errorf("accepted changed marker %s", change[0])
+			}
+		}
+		write(currentEBPF, "ebpf-engine-tests.txt", transcript)
+		if verifyHostedBundle(ebpfDirectory, dir, sourceRun) == nil {
+			t.Error("accepted legacy eBPF transcript with current evidence")
+		}
+		for _, change := range [][2]string{
+			{"packet_decisions_blocked_baseline=2", "packet_decisions_blocked_baseline=3"},
+			{"packet_decisions_blocked_baseline=2", ""},
+			{"smoke_timeout_src_port=18080", ""},
+			{"flow_expected_src_port=18083", ""},
+			{`"src_port":18083`, `"src_port":18080`},
+		} {
+			path := write(dir, "capability-agent-smoke.txt", strings.Replace(currentSmoke, change[0], change[1], 1))
+			if validateHostedFlowEvidence(path, true) == nil {
+				t.Errorf("accepted changed smoke evidence %s", change[0])
+			}
+		}
+		write(dir, "capability-agent-smoke.txt", currentSmoke)
 		write(dir, "rolling-fail-open-evidence.txt", rollingEvidence)
-		if err := verifyHostedBundle(ebpfDirectory, dir, revision); err == nil {
+		if err := verifyHostedBundle(currentEBPF, dir, sourceRun); err == nil {
 			t.Fatal("accepted legacy fail-open timing as continuity proof")
 		}
 		write(dir, "capability-agent-smoke.txt", smokeEvidence)
@@ -1371,7 +1413,7 @@ func TestValidateHostedFlowEvidenceRejectsMissingJSONRecord(t *testing.T) {
 	if err := os.WriteFile(path, []byte("capability-only DaemonSet attached and enforced the smoke policy\nflow_streaming=passed\n"), 0o600); err != nil {
 		t.Fatalf("write smoke evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err == nil {
+	if err := validateHostedFlowEvidence(path, false); err == nil {
 		t.Fatal("hosted flow verifier accepted a marker without a JSON record")
 	}
 }
@@ -1388,7 +1430,7 @@ func TestValidateHostedFlowEvidenceIgnoresLabeledSecurityContextJSON(t *testing.
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write labeled security-context evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err != nil {
+	if err := validateHostedFlowEvidence(path, false); err != nil {
 		t.Fatalf("labeled security-context JSON interfered with flow evidence: %v", err)
 	}
 }
@@ -1404,7 +1446,7 @@ func TestValidateHostedFlowEvidenceRejectsUnexpectedFlowTuple(t *testing.T) {
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write unexpected-tuple flow evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err == nil {
+	if err := validateHostedFlowEvidence(path, false); err == nil {
 		t.Fatal("hosted flow verifier accepted a blocked flow for an unexpected tuple")
 	}
 }
@@ -1420,7 +1462,7 @@ func TestValidateHostedFlowEvidenceRejectsNonDefaultDenyReason(t *testing.T) {
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write non-default-deny flow evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err == nil {
+	if err := validateHostedFlowEvidence(path, false); err == nil {
 		t.Fatal("hosted flow verifier accepted a blocked flow with a non-default-deny reason")
 	}
 }
@@ -1436,7 +1478,7 @@ func TestValidateHostedFlowEvidenceRejectsZeroTCPSourcePort(t *testing.T) {
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write zero-source-port flow evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err == nil {
+	if err := validateHostedFlowEvidence(path, false); err == nil {
 		t.Fatal("hosted flow verifier accepted a TCP record with a zero source port")
 	}
 }
@@ -1446,13 +1488,13 @@ func TestValidateHostedFlowEvidenceRejectsMalformedJSONRecord(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{\"timestamp\":\"2026-09-19T00:00:00Z\",\"policy_epoch\":1,\"cgroup_id\":123,\"direction\":\"egress\",\"protocol\":\"TCP\",\"src_ip\":\"10.244.0.2\",\"src_port\":40000,\"dst_ip\":\"10.244.0.3\",\"dst_port\":8080,\"action\":\"blocked\",\"schema_version\":1}\n"), 0o600); err != nil {
 		t.Fatalf("write malformed flow evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err == nil {
+	if err := validateHostedFlowEvidence(path, false); err == nil {
 		t.Fatal("hosted flow verifier accepted an incomplete JSON record")
 	}
 	if err := os.WriteFile(path, []byte("{\"timestamp\":\"2026-09-19T00:00:00Z\",\"policy_epoch\":1,\"cgroup_id\":123,\"direction\":\"egress\",\"protocol\":\"ICMP\",\"src_ip\":\"10.244.0.2\",\"src_port\":null,\"dst_ip\":\"10.244.0.3\",\"dst_port\":0,\"action\":\"blocked\",\"reason\":\"policy denied\",\"schema_version\":1}\n"), 0o600); err != nil {
 		t.Fatalf("write null flow evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err == nil {
+	if err := validateHostedFlowEvidence(path, false); err == nil {
 		t.Fatal("hosted flow verifier accepted a null required field")
 	}
 }
@@ -1463,7 +1505,7 @@ func TestValidateHostedFlowEvidenceRejectsWhitespaceReason(t *testing.T) {
 	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
 		t.Fatalf("write whitespace-reason flow evidence: %v", err)
 	}
-	if err := validateHostedFlowEvidence(path); err == nil {
+	if err := validateHostedFlowEvidence(path, false); err == nil {
 		t.Fatal("hosted flow verifier accepted a whitespace-only decision reason")
 	}
 }
@@ -1674,6 +1716,14 @@ func referenceHostedFixture(includePolicyBuckets bool) string {
 		fmt.Fprintf(&fixture, "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: reference-policy-%02d\n  namespace: ztap-performance\nspec:\n  podSelector:\n    matchLabels:\n      phase5-bucket: \"%02d\"\n", index, index)
 	}
 	return fixture.String()
+}
+
+func TestHostedFixtureRejectsSignedIndices(t *testing.T) {
+	for _, suffix := range []string{"+01", "-00"} {
+		if _, err := parseHostedFixtureIndex("fixture.yaml", "pod-"+suffix, "pod-", 3, 2); err == nil {
+			t.Fatalf("accepted signed suffix %q", suffix)
+		}
+	}
 }
 
 func TestValidateHostedObjectNamesRejectsDuplicate(t *testing.T) {

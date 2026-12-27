@@ -213,6 +213,23 @@ both source revisions and the environment. Local compiler improvements do
 not update the historical reference measurements above; those require fresh
 Linux evidence for the changed commit.
 
+### Peer expansion benchmark
+
+```sh
+GOMAXPROCS=2 GOFLAGS='-p=1 -buildvcs=false' \
+  go test ./internal/policy -run '^$' \
+  -bench '^BenchmarkCompilePeerExpansion$/^named-cidr(-overlap)?$' \
+  -benchmem -count=5
+```
+
+Each synthetic workload compiles 100 policies against 5,000 remote Pods
+in 200 namespaces and produces 2,500 rules. The overlap case includes nested
+blocks, exceptions, explicit restoration of an excluded address, and TCP and
+UDP named ports. This measures compiler work only. Use the identical
+`peer_benchmark_test.go` on both revisions, copying it into a disposable
+baseline checkout if needed. Record individual timings and allocations,
+toolchain, host and revisions separately from the reference fixture.
+
 ### Local compiler comparison (October 8, 2026)
 
 On an Apple M4 running macOS `27.0.1`, Go `1.27.1` (`darwin/arm64`), and
@@ -360,7 +377,9 @@ leaves files owned by root, restore ownership before reusing the checkout.
 For a hosted measurement run, manually dispatch
 `.github/workflows/migration-ci.yml` with `run_performance_preflight=true`
 and `migration_ci_run_id` set to a successful push run for the exact selected
-commit and branch. The workflow downloads that run's eBPF and Kubernetes
+commit and branch. The qualifying push workflow currently runs on `main`
+and `codex/streamline-ztap`. A PR run cannot supply the push evidence.
+The workflow downloads that run's eBPF and Kubernetes
 evidence, captures the environment, runs measurements, and verifies the
 combined bundle. This dispatch is separate from the required merge checks.
 
@@ -441,7 +460,8 @@ The verifier requires the exact artifact set, consistent run and
 environment metadata, and the required sample counts. It recomputes percentile,
 packet, resource, map-memory, and flow-accounting summaries from retained
 samples. Unknown or duplicate JSON fields, duplicate environment keys,
-extra evidence JSON files, symlinks, and non-regular files fail verification.
+unexpected `phase5-*.json` files, symlinks, and non-regular evidence files
+fail verification.
 
 Kernel-map evidence reports calculated bounded-map payload capacity and
 kernel-reported memlock where available, with snapshots before warm-up,
@@ -453,7 +473,19 @@ unexplained map growth after warm-up.
 Hosted Kubernetes evidence binds resource and rollout samples to actual
 Pod, container, cgroup, and node identities. It includes the exact fixture,
 three quiet five-second resource samples, readiness/status probes, a blocked
-flow for the smoke client's exact tuple, and same-node rollout timestamps.
+TCP egress flow and same-node rollout timestamps. The initial probe uses
+source port 18080 and must increase the default-deny counter above its
+pre-probe baseline. The post-restart probe reserves port 18083. Its event
+must match that port, the client and backend IPv4 addresses, and destination
+port 8080. Earlier continuity traffic cannot supply the matching event.
+The original unversioned captures required only a nonzero source port.
+The guard verifier counts at least eight advancing reports and rejects
+successful controls through the recorded end of the outage.
+
+The quiet helper now computes CPU consumption over the interval between
+tick samples. Older helper results can understate CPU use because the
+denominator included shutdown time. Retained historical values are unchanged.
+
 `memory.current` includes non-RSS charges and is a conservative cgroup-memory
 upper bound, distinct from the helper's RSS measurement.
 
@@ -473,6 +505,10 @@ privileged Linux eBPF integration, the runtime image, and Kubernetes
 acceptance in a disposable kind cluster. It also builds the Linux arm64
 binary. Privileged jobs run only for trusted repository events.
 
+Go tests and the two trusted kind jobs can start while lint runs. Required
+CI still checks their outcomes. Earlier starts can consume additional runner
+minutes on failed changes.
+
 The optional hosted performance job requires a successful push run for the
 same source commit and branch. It verifies fresh measurement JSON, the
 recorded Linux environment, and the downloaded eBPF/Kubernetes transcripts.
@@ -488,12 +524,24 @@ the successful push run ID supplied as `migration_ci_run_id`. Take these
 expected values from the workflow runs, rather than from the downloaded
 evidence itself.
 
+For versioned measurements, the verifier checks the eBPF transcript's
+source commit, push run ID, producing job attempt and all four gate markers.
+Use the eBPF job's attempt even if a later partial rerun skipped that job.
+With the direct CLI, supply `--migration-ci-run-id` and `--ebpf-run-attempt`
+alongside the hosted directories. Unversioned historical measurements retain
+their original gate-only check. Use the measured revision's verifier for
+older versioned transcripts that lack these fields. The markers establish
+consistency with the supplied run details. Obtain artifacts from the trusted
+workflow itself.
+
 ```sh
 ztap_measurement_run_id='<dispatch-run-id>'
 ztap_migration_run_id='<successful-push-run-id>'
 ztap_commit='<full-measured-commit-sha>'
 ztap_branch='<selected-branch>'
 ztap_evidence_dir="$(mktemp -d)"
+ztap_ebpf_attempt="$(gh api "repos/saadshabir/ZTAP/actions/runs/$ztap_migration_run_id/jobs?per_page=100" \
+  --jq '.jobs[] | select(.name == "eBPF Verification (Linux)" and .conclusion == "success") | .run_attempt')"
 
 gh run download "$ztap_measurement_run_id" --repo saadshabir/ZTAP \
   --name hosted-performance-preflight-evidence --dir "$ztap_evidence_dir"
@@ -503,6 +551,7 @@ make verify-performance \
   PHASE5_EXPECTED_RUN_ID="${ztap_measurement_run_id}-${ztap_commit}" \
   PHASE5_ENVIRONMENT_FILE="$ztap_evidence_dir/performance-preflight-environment.txt" \
   PHASE5_EXPECTED_MIGRATION_RUN_ID="$ztap_migration_run_id" \
+  PHASE5_EXPECTED_EBPF_ATTEMPT="$ztap_ebpf_attempt" \
   PHASE5_EXPECTED_COMMIT="$ztap_commit" \
   PHASE5_EXPECTED_REF="refs/heads/$ztap_branch" \
   PHASE5_EXPECTED_WORKFLOW_RUN_ID="$ztap_measurement_run_id" \

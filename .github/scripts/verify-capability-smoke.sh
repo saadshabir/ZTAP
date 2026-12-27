@@ -2,6 +2,7 @@
 set -euo pipefail
 (
 set -euo pipefail
+source .github/scripts/lib/deny-probe.sh
 test "${ZTAP_KINDNET_NETWORKPOLICY_DISABLED:-}" = 1
 printf '%s\n' 'kindnet_networkpolicy_controller=disabled'
 bash .github/scripts/install-kind-agent.sh
@@ -366,17 +367,33 @@ control_service_response="$(kubectl -n ztap-smoke exec smoke-control -- wget -qO
 test "$control_service_response" = ok
 
 printf '%s\n' '--- selected client must be blocked ---'
-if kubectl -n ztap-smoke exec smoke-client -- wget -qO- -T 3 "http://$server_ip:8080/"; then
-  printf '%s\n' 'selected smoke-client reached the server despite default-deny egress' >&2
-  exit 1
-fi
+CGO_ENABLED=0 GOOS=linux GOARCH="${ZTAP_TEST_ARCH:-amd64}" go build -o "$RUNNER_TEMP/ztap-deny-probe" ./tools/phase5probe
+kubectl cp "$RUNNER_TEMP/ztap-deny-probe" ztap-smoke/smoke-client:/tmp/deny-probe
+kubectl -n ztap-smoke exec smoke-client -- chmod 0755 /tmp/deny-probe
+ephemeral_range="$(kubectl -n ztap-smoke exec smoke-client -- cat /proc/sys/net/ipv4/ip_local_port_range)"
+read -r ephemeral_start _ <<< "$ephemeral_range"
+test "$ephemeral_start" -gt 18083
 
+# Only smoke-client is selected at this stage. Take the baseline immediately
+# before its first denied connection, before any continuity probes start.
+deny_metric='ztap_packet_decisions_total{action="blocked",direction="egress",reason="default_deny"}'
+metrics="$(curl --fail --silent http://127.0.0.1:19090/metrics)"
+test "$(read_uint_metric ztap_enforced_cgroups "$metrics")" -eq 1
+if baseline="$(read_counter_metric "$deny_metric" "$metrics")"; then
+  :
+else
+  metric_status=$?
+  test "$metric_status" -eq 2 || exit "$metric_status"
+  baseline=0
+fi
+expect_deny_timeout "$server_ip" 18080
+printf 'smoke_timeout_src_port=18080\npacket_decisions_blocked_baseline=%s\n' "$baseline"
 observed_deny=0
 packet_decisions_blocked_default_deny=
 for ((attempt = 0; attempt < 30; attempt++)); do
   metrics="$(curl --fail --silent http://127.0.0.1:19090/metrics 2>/dev/null || true)"
-  if packet_decisions_blocked_default_deny="$(read_counter_metric 'ztap_packet_decisions_total{action="blocked",direction="egress",reason="default_deny"}' "$metrics")"; then
-    if [ "$packet_decisions_blocked_default_deny" -gt 0 ]; then
+  if packet_decisions_blocked_default_deny="$(read_counter_metric "$deny_metric" "$metrics")"; then
+    if [ "$packet_decisions_blocked_default_deny" -gt "$baseline" ]; then
       observed_deny=1
       break
     fi
@@ -419,10 +436,7 @@ printf 'selector_peer_policy_epoch=%s\n' "$active_policy_epoch"
 selector_pod_response="$(kubectl -n ztap-smoke exec smoke-client -- wget -qO- -T 3 "http://$server_ip:8080/")"
 test "$selector_pod_response" = ok
 printf '%s\n' 'selector_peer_direct_podip=allowed'
-if kubectl -n ztap-smoke exec smoke-client -- wget -qO- -T 3 "http://$service_ip:8080/"; then
-  printf '%s\n' 'selector peer unexpectedly allowed Service ClusterIP access' >&2
-  exit 1
-fi
+expect_deny_timeout "$service_ip" 18081
 printf '%s\n' 'selector_peer_service_clusterip=blocked'
 
 printf '%s\n' '--- explicit ClusterIP ipBlock permits the Service frontend, not the backend PodIP ---'
@@ -453,10 +467,7 @@ printf 'explicit_clusterip_policy_epoch=%s\nexplicit_clusterip_ipblock_cidr=%s/3
 explicit_service_response="$(kubectl -n ztap-smoke exec smoke-client -- wget -qO- -T 3 "http://$service_ip:8080/")"
 test "$explicit_service_response" = ok
 printf '%s\n' 'explicit_clusterip_ipblock_service=allowed'
-if kubectl -n ztap-smoke exec smoke-client -- wget -qO- -T 3 "http://$server_ip:8080/"; then
-  printf '%s\n' 'explicit ClusterIP ipBlock unexpectedly allowed direct backend PodIP access' >&2
-  exit 1
-fi
+expect_deny_timeout "$server_ip" 18082
 printf '%s\n' 'explicit_clusterip_ipblock_podip=blocked'
 printf '%s\n' 'smoke_enforcement=passed'
 ) 2>&1 | tee capability-agent-smoke.txt

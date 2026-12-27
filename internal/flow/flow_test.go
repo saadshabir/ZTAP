@@ -863,82 +863,70 @@ func TestUint32ToIP(t *testing.T) {
 }
 
 func TestMonitor_SubscriberLifecycle_NoPanic(t *testing.T) {
-	// This test verifies that stopping a monitor while a subscriber's context
-	// is cancelled does not cause a double-close panic.
-	reader := &delayedReader{events: []RawFlowEvent{
-		{Protocol: ProtocolTCP, Direction: DirectionEgress, Action: ActionAllowed},
-	}, delay: 50 * time.Millisecond}
-	monitor := NewMonitor(reader)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-
-	if err := monitor.Start(ctx); err != nil {
+	// An idle reader makes any receive before cancellation a failure.
+	monitor := NewMonitor(&testReader{})
+	if err := monitor.Start(t.Context()); err != nil {
 		t.Fatalf("Start error: %v", err)
 	}
 
-	// Create multiple subscribers
-	subCtx1, subCancel1 := context.WithCancel(ctx)
-	subCtx2, subCancel2 := context.WithCancel(ctx)
+	subCtx1, subCancel1 := context.WithCancel(t.Context())
+	defer subCancel1()
+	subCtx2, subCancel2 := context.WithCancel(t.Context())
+	defer subCancel2()
 	ch1 := monitor.SubscribeWithDrops(subCtx1, false, nil)
 	ch2 := monitor.SubscribeWithDrops(subCtx2, false, nil)
-	_ = ch1
-	_ = ch2
-
-	// Cancel one subscriber's context right before stopping
-	subCancel1()
-	time.Sleep(10 * time.Millisecond) // Give goroutine time to run
-
-	// Stop the monitor - should close remaining subscribers without panic
-	cancel()
-	if err := monitor.Stop(); err != nil {
-		t.Fatalf("Stop error: %v", err)
+	select {
+	case <-ch1:
+		t.Fatal("first subscription closed or received an event before cancellation")
+	default:
 	}
 
-	// Cancel the second subscriber's context after stop
-	subCancel2()
-	time.Sleep(10 * time.Millisecond)
-
-	// Verify channels are closed
+	subCancel1()
 	select {
 	case _, ok := <-ch1:
 		if ok {
-			// Might receive a buffered event, drain
-			for range ch1 {
-			}
+			t.Fatal("unexpected event from idle reader")
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Error("ch1 should be closed")
+	case <-time.After(time.Second):
+		t.Fatal("cancelling the first subscription did not close it")
+	}
+	select {
+	case <-ch2:
+		t.Fatal("second subscription closed or received an event before Stop")
+	default:
 	}
 
+	// Stop must close the remaining subscription while its context is live.
+	if err := monitor.Stop(); err != nil {
+		t.Fatalf("Stop error: %v", err)
+	}
 	select {
 	case _, ok := <-ch2:
 		if ok {
-			for range ch2 {
-			}
+			t.Fatal("unexpected event from idle reader")
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Error("ch2 should be closed")
+	default:
+		t.Fatal("second subscription still open after Stop")
 	}
 }
 
 func TestMonitor_SubscribeAfterStop(t *testing.T) {
-	reader := &testReader{events: nil}
-	monitor := NewMonitor(reader)
+	monitor := NewMonitor(&testReader{})
+	if err := monitor.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := monitor.Stop(); err != nil {
+		t.Fatal(err)
+	}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	_ = monitor.Start(ctx)
-	cancel()
-	_ = monitor.Stop()
-
-	// Subscribing after stop should return a closed channel
-	ch := monitor.SubscribeWithDrops(ctx, false, nil)
+	// A cancelled context would reject the subscription on its own.
+	ch := monitor.SubscribeWithDrops(t.Context(), false, nil)
 	select {
 	case _, ok := <-ch:
 		if ok {
 			t.Error("expected closed channel after stop")
 		}
-	case <-time.After(500 * time.Millisecond):
+	default:
 		t.Error("channel should be closed immediately")
 	}
 }

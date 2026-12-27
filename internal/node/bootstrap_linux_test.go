@@ -3,10 +3,13 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -102,5 +105,57 @@ func TestNodeBootstrapRejectsSymlinkAndHardlink(t *testing.T) {
 				t.Fatal("accepted a redirected bootstrap record")
 			}
 		})
+	}
+}
+
+func TestBootstrapReadinessRequiresLivePublisher(t *testing.T) {
+	if dir := os.Getenv("ZTAP_TEST_READY_DIR"); dir != "" {
+		file, _, err := openZTAPLock(dir, readyLockName, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = file.Close() }()
+		if err := markBootstrapReady(file); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println("published")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+
+	dir := t.TempDir()
+	if _, err := BootstrapLastSuccess(dir); err == nil {
+		t.Fatal("accepted unpublished state")
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBootstrapReadinessRequiresLivePublisher$")
+	cmd.Env = append(os.Environ(), "ZTAP_TEST_READY_DIR="+dir)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "published\n" {
+		t.Fatalf("publisher not ready: %q %v", line, err)
+	}
+	if _, err := BootstrapLastSuccess(dir); err == nil {
+		t.Fatal("accepted a different publisher")
+	}
+	if last, err := bootstrapLastSuccess(dir, cmd.Process.Pid); err != nil || last.IsZero() {
+		t.Fatalf("live publisher: %v, %v", last, err)
+	}
+	_ = in.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bootstrapLastSuccess(dir, cmd.Process.Pid); err == nil {
+		t.Fatal("accepted stale readiness file")
 	}
 }

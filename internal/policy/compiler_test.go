@@ -235,6 +235,58 @@ func TestCompileNativePoliciesResolvesNamedPortsOnDestinations(t *testing.T) {
 	}
 }
 
+func TestNamedCIDRDestinationsAcrossRulesAndSnapshots(t *testing.T) {
+	web := NamedPort{Name: "web", Protocol: ProtocolTCP}
+	admin := NamedPort{Name: "admin", Protocol: ProtocolTCP}
+	server := func(name, ip string, port uint16) ResolvedPod {
+		return ResolvedPod{Name: name, PodIPs: []netip.Addr{mustAddr(ip)}, NamedPorts: map[NamedPort]uint16{web: port}}
+	}
+	input := basicResolutionInput(
+		ResolvedPod{Name: "client", Local: true, CgroupIDs: []uint64{1}},
+		server("a", "255.255.255.255", 8000),
+		server("b", "10.0.0.1", 8001),
+		server("c", "10.0.0.0", 8002),
+		server("d", "10.0.0.0", 8003),
+		server("host", "10.0.0.2", 8004),
+		server("v6", "2001:db8::1", 8005),
+	)
+	input.Pods[2].NamedPorts[admin] = 9001
+	input.Pods[5].HostNetwork = true
+	block := func(cidr string, except ...string) networkingv1.NetworkPolicyPeer {
+		return networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: cidr, Except: except}}
+	}
+	p := nativePolicy("default", "named", nil, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
+		{
+			To: []networkingv1.NetworkPolicyPeer{
+				block("255.255.255.255/32"), block("10.0.0.0/32"),
+				block("10.0.0.0/30", "10.0.0.1/32"), block("10.0.0.0/32"),
+			},
+			Ports: []networkingv1.NetworkPolicyPort{{Port: new(intstr.FromString("web"))}},
+		},
+		// The first rule skipped this address between two matched ranges.
+		// A later rule must still see its original port declaration.
+		{
+			To:    []networkingv1.NetworkPolicyPeer{block("0.0.0.0/0")},
+			Ports: []networkingv1.NetworkPolicyPort{{Port: new(intstr.FromString("admin"))}},
+		},
+	})
+	rule := func(cidr string, port uint16) Rule {
+		return Rule{CgroupID: 1, Direction: DirectionEgress, Peer: mustPrefix(cidr), Protocol: ProtocolTCP, Port: port}
+	}
+	check := func(adminRule Rule) {
+		t.Helper()
+		got, err := CompileNativePolicies([]NativeNetworkPolicy{p}, input)
+		want := []Rule{rule("10.0.0.0/32", 8002), rule("10.0.0.0/32", 8003), adminRule, rule("255.255.255.255/32", 8000)}
+		if err != nil || len(got.Rejected) != 0 || !reflect.DeepEqual(got.PolicySet.Rules, want) {
+			t.Fatalf("compiled %+v, err=%v, want rules %+v", got, err, want)
+		}
+	}
+	check(rule("10.0.0.1/32", 9001))
+	input.Pods[2].PodIPs = []netip.Addr{mustAddr("10.0.0.4")}
+	input.Pods[2].NamedPorts[admin] = 9002
+	check(rule("10.0.0.4/32", 9002))
+}
+
 func TestCompileNativePoliciesDeletionRemovesOnlyDeletedContribution(t *testing.T) {
 	dbPolicy := nativePolicy("default", "web-db", map[string]string{"app": "web"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{{
 		To:    []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}}},
@@ -362,6 +414,7 @@ func TestCompileNativePoliciesQuarantinesOnlyRejectedLocalSubjects(t *testing.T)
 	bad := nativePolicy("default", "bad-ingress", map[string]string{"app": "bad"}, []string{"Ingress"}, []networkingv1.NetworkPolicyIngressRule{
 		{From: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "198.51.100.0/24"}}}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromString("invalid_port"))}}},
 	}, nil)
+	bad.UID = "policy-uid"
 	bad.Generation = 11
 	good := nativePolicy("default", "good-egress", map[string]string{"app": "good"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
 		{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.9/32"}}}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}}},
@@ -378,6 +431,9 @@ func TestCompileNativePoliciesQuarantinesOnlyRejectedLocalSubjects(t *testing.T)
 	}
 	if len(result.Rejected) != 1 || result.Rejected[0].Name != "bad-ingress" || result.Rejected[0].Field != "spec.ingress[0].ports[0].port" {
 		t.Fatalf("rejected = %#v", result.Rejected)
+	}
+	if result.Rejected[0].UID != "policy-uid" {
+		t.Fatalf("missing rejected UID: %+v", result.Rejected[0])
 	}
 	if result.Rejected[0].Generation != 11 {
 		t.Fatalf("rejected generation = %d, want 11", result.Rejected[0].Generation)

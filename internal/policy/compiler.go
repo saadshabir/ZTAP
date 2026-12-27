@@ -119,6 +119,7 @@ type ResolutionInput struct {
 // RejectedPolicy is a stable diagnostic for a policy excluded from ordinary
 // rule compilation. Selected local subjects are quarantined independently.
 type RejectedPolicy struct {
+	UID        string
 	Document   int
 	Namespace  string
 	Name       string
@@ -238,6 +239,7 @@ func (s *compileState) podCandidates(namespace string, selector *metav1.LabelSel
 
 type compileState struct {
 	podIndexes map[string]*podIndex
+	namedByIP  []namedDestination
 	input      ResolutionInput
 	namespaces map[string]map[string]string
 	subjects   map[uint64]*subjectState
@@ -621,18 +623,17 @@ type resolvedRulePeers struct {
 
 func (s *compileState) resolvePeers(policy *NativeNetworkPolicy, peers []networkingv1.NetworkPolicyPeer, namedEgress bool) (resolvedRulePeers, error) {
 	var resolved resolvedRulePeers
-	cidrs := make(map[netip.Prefix]struct{})
+	var cidrs []netip.Prefix
 	for _, peer := range peers {
 		if peer.IPBlock != nil {
 			prefixes, err := ExpandNativeIPBlock(*peer.IPBlock)
 			if err != nil {
 				return resolvedRulePeers{}, err
 			}
-			resolved.prefixes = append(resolved.prefixes, prefixes...)
 			if namedEgress {
-				for _, prefix := range prefixes {
-					cidrs[prefix] = struct{}{}
-				}
+				cidrs = append(cidrs, prefixes...)
+			} else {
+				resolved.prefixes = append(resolved.prefixes, prefixes...)
 			}
 			continue
 		}
@@ -682,30 +683,73 @@ func (s *compileState) resolvePeers(policy *NativeNetworkPolicy, peers []network
 		}
 	}
 	if len(cidrs) != 0 {
+		// IP blocks can resolve named ports from any matching Pod. Selector
+		// peers must keep their own declarations, even at a shared address.
+		cidrs = uniqueSortedPrefixes(cidrs)
 		resolved.namedDestinations = s.appendNamedCIDRDestinations(resolved.namedDestinations, cidrs)
+		if len(resolved.prefixes) == 0 {
+			resolved.prefixes = cidrs
+			return resolved, nil
+		}
+		resolved.prefixes = append(resolved.prefixes, cidrs...)
 	}
 	resolved.prefixes = uniqueSortedPrefixes(resolved.prefixes)
 	return resolved, nil
 }
 
-// An egress CIDR supplies the address constraint. Only an observed destination
-// Pod can supply the port number, so the resulting rule is scoped to its IP.
-func (s *compileState) appendNamedCIDRDestinations(destinations []namedDestination, cidrs map[netip.Prefix]struct{}) []namedDestination {
-	for _, pod := range s.input.Pods {
+// Keep all declarations at a shared IP. addNamedPort deduplicates by IP
+// and resolved port, so distinct port numbers must survive this lookup.
+func indexNamedDestinations(pods []ResolvedPod) []namedDestination {
+	count := 0
+	for i := range pods {
+		if !pods[i].HostNetwork && len(pods[i].NamedPorts) != 0 {
+			count += len(pods[i].PodIPs)
+		}
+	}
+	index := make([]namedDestination, 0, count)
+	for i := range pods {
+		pod := &pods[i]
 		if pod.HostNetwork || len(pod.NamedPorts) == 0 {
 			continue
 		}
 		for _, address := range pod.PodIPs {
-			if !address.Is4() {
-				continue
-			}
-			for length := 32; length >= 0; length-- {
-				if _, matches := cidrs[netip.PrefixFrom(address, length).Masked()]; matches {
-					destinations = append(destinations, namedDestination{address: netip.PrefixFrom(address, 32), ports: pod.NamedPorts})
-					break
-				}
+			if address.Is4() {
+				index = append(index, namedDestination{address: netip.PrefixFrom(address, 32), ports: pod.NamedPorts})
 			}
 		}
+	}
+	slices.SortFunc(index, func(a, b namedDestination) int {
+		return a.address.Addr().Compare(b.address.Addr())
+	})
+	return index
+}
+
+func (s *compileState) appendNamedCIDRDestinations(destinations []namedDestination, cidrs []netip.Prefix) []namedDestination {
+	// Build once per snapshot, only when an egress IPBlock needs named ports.
+	if s.namedByIP == nil {
+		s.namedByIP = indexNamedDestinations(s.input.Pods)
+	}
+
+	// In network address order, overlapping blocks can only repeat
+	// destinations already consumed. Never rescan or append those twice.
+	remaining := s.namedByIP
+	for _, prefix := range cidrs {
+		start := sort.Search(len(remaining), func(i int) bool {
+			return !remaining[i].address.Addr().Less(prefix.Addr())
+		})
+		remaining = remaining[start:]
+		end := 0
+		for end < len(remaining) && prefix.Contains(remaining[end].address.Addr()) {
+			end++
+		}
+		if len(destinations) == 0 {
+			// Borrow the first range. Cap it so appending another range
+			// cannot overwrite the index used by subsequent rules.
+			destinations = remaining[:end:end]
+		} else {
+			destinations = append(destinations, remaining[:end]...)
+		}
+		remaining = remaining[end:]
 	}
 	return destinations
 }
@@ -713,6 +757,7 @@ func (s *compileState) appendNamedCIDRDestinations(destinations []namedDestinati
 func (s *compileState) addRejected(policy *NativeNetworkPolicy, err error) {
 	diagnostic := RejectedPolicy{Document: 1, Namespace: nativePolicyNamespace(policy), Name: nativePolicyName(policy), Message: err.Error()}
 	if policy != nil && policy.NetworkPolicy != nil {
+		diagnostic.UID = string(policy.UID)
 		diagnostic.Generation = policy.Generation
 	}
 	var validationErr NativeValidationError
@@ -916,9 +961,9 @@ func sortUniqueAddrs(values []netip.Addr) []netip.Addr {
 	return slices.Compact(values)
 }
 
-func uniqueSortedPrefixes(values []netip.Prefix) []netip.Prefix {
-	result := make([]netip.Prefix, len(values))
-	for i, value := range values {
+// uniqueSortedPrefixes normalizes a private peer slice in place.
+func uniqueSortedPrefixes(result []netip.Prefix) []netip.Prefix {
+	for i, value := range result {
 		result[i] = value.Masked()
 	}
 	slices.SortFunc(result, func(left, right netip.Prefix) int {

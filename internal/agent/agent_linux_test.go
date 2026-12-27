@@ -944,6 +944,8 @@ func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
 	provider.snapshot.EventDrops[0].Count = 3
 	provider.snapshot.SlotCleanupFailures = 3
 	status.refreshEngineMetrics()
+	// Polling the same cumulative snapshot again must add zero to every counter.
+	status.refreshEngineMetrics()
 
 	recorder := httptest.NewRecorder()
 	status.server.Handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -965,7 +967,7 @@ func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
 		`ztap_flow_events_dropped_total{reason="ring_full"} 3`,
 		`ztap_policy_slot_cleanup_failures_total 3`,
 	} {
-		if !strings.Contains(body, want) {
+		if !strings.Contains(body, "\n"+want+"\n") {
 			t.Fatalf("metrics body missing %q:\n%s", want, body)
 		}
 	}
@@ -1199,6 +1201,7 @@ func TestNativeAgentLogsRejectedPolicyOncePerGeneration(t *testing.T) {
 	state := newNativeDiagnosticLogState()
 	rejected := []policy.RejectedPolicy{{
 		Document:   1,
+		UID:        "first",
 		Namespace:  "apps",
 		Name:       "bad",
 		Generation: 3,
@@ -1223,6 +1226,14 @@ func TestNativeAgentLogsRejectedPolicyOncePerGeneration(t *testing.T) {
 	logNativeReconcile(options, "reconcile-4", 1, time.Millisecond, committedResult(policy.CompileResult{Rejected: rejected}), 0, nativeClassificationReport{}, nil, state)
 	if got := strings.Count(output.String(), "native policy rejected"); got != 2 {
 		t.Fatalf("rejected diagnostic count after generation change = %d, want 2; logs:\n%s", got, output.String())
+	}
+	// A delete and recreation between snapshots can reuse name and generation.
+	rejected[0].UID = "replacement"
+	for range 2 {
+		logNativeReconcile(options, "replacement", 1, time.Millisecond, committedResult(policy.CompileResult{Rejected: rejected}), 0, nativeClassificationReport{}, nil, state)
+	}
+	if got := strings.Count(output.String(), "native policy rejected"); got != 3 {
+		t.Fatalf("recreated policy should be reported once: %s", output.String())
 	}
 }
 

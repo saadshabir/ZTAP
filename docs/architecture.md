@@ -26,9 +26,12 @@ Run [the coverage check](deployment.md#install) after rollout. It verifies both
 DaemonSets by controller UID and node name against the Linux node inventory.
 Custom taints can admit only the initializer. Both processes share a service
 account and writable runtime storage, so both must be trusted.
-The initializer periodically refreshes its record. Failed refreshes can leave
-the previous successful record in place. Process liveness gives no freshness
-bound.
+The initializer becomes Ready after its first successful publication. Its
+exec probe checks a process-owned lock held by PID 1 in the initializer's
+private PID namespace. A stale file or another Pod's publisher cannot
+satisfy that check. Failed refreshes preserve the previous verified record.
+Readiness imposes no age limit. See [deployment](deployment.md#install)
+for the last publication time.
 
 The enforcing CLI enables the inherited guard. At startup the agent checks
 file safety, schema, boot ID, node name, nonempty Node UID and host network
@@ -52,12 +55,13 @@ Each [monitor](../internal/flow/monitor.go) owns one reader session after
 successful startup. Subscribe before startup to capture the first event.
 Cancellation, reader exit and explicit stop all end the session. Stop waits
 for reader shutdown, fan-out and discard accounting. A retry opens a new
-session. The agent keeps the exclusive ring reader and fans events out to
-bounded CLI and exporter subscriptions. A slow subscriber loses only its own
-events. The exporter drains queued events against the existing attribution
-history, with separate counters for saturation and shutdown losses. When the
-CLI reads the ring directly, it reports discarded userspace records on stderr
-at shutdown.
+session. With OTLP flow logging enabled, the agent owns the exclusive ring
+reader and distributes events to bounded CLI and exporter subscriptions.
+A slow subscriber loses only its own events. The exporter drains queued
+events against the existing attribution history, with separate counters
+for saturation and shutdown losses. With OTLP disabled, the CLI can open
+the ring directly and report discarded userspace records on stderr at
+shutdown.
 
 ## Candidate validity
 
@@ -77,7 +81,9 @@ at shutdown.
    resolved IDs. Unresolved running containers with IDs schedule another
    reconciliation even after success.
 3. Apply [policy semantics](policies.md). Offline validation rejects invalid
-   input. During live compilation a rejected policy contributes diagnostics
+   input. The agent deduplicates live rejection diagnostics by resource UID
+   and generation, so a replacement policy can emit its own diagnostic.
+   During live compilation a rejected policy contributes diagnostics
    and direction-specific quarantine for its selected local subjects. If the
    subject selector is unusable, the fallback covers all local Pods in the
    policy namespace except those using `hostNetwork`. Accepted policies still

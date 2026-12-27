@@ -16,10 +16,51 @@ import (
 )
 
 func verifyHostedEvidence(ebpfDirectory, capabilityDirectory string) error {
-	return verifyHostedBundle(ebpfDirectory, capabilityDirectory, "")
+	return verifyHostedBundle(ebpfDirectory, capabilityDirectory, hostedSource{})
 }
 
-func verifyHostedBundle(ebpfDirectory, capabilityDirectory, revision string) error {
+type hostedSource struct {
+	revision, runID, ebpfAttempt string
+}
+
+func verifyEBPFTranscript(path string, source hostedSource) error {
+	if err := requireHostedExactLine(path, "ebpf_engine_runtime_gate=passed"); err != nil {
+		return err
+	}
+	// Only the original, unversioned measurements used unbound transcripts.
+	if source.revision == "" {
+		text, err := readHostedEvidence(path)
+		if err != nil {
+			return err
+		}
+		if source.ebpfAttempt != "" || strings.Contains(text, "ebpf_source_sha=") || strings.Contains(text, "ebpf_run_") {
+			return errors.New("versioned eBPF evidence with legacy measurements")
+		}
+		return nil
+	}
+	for _, value := range []string{source.runID, source.ebpfAttempt} {
+		n, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != value {
+			return errors.New("current hosted evidence requires positive --migration-ci-run-id and --ebpf-run-attempt")
+		}
+	}
+	for _, marker := range []string{
+		"ebpf_source_sha=" + source.revision,
+		"ebpf_run_id=" + source.runID,
+		"ebpf_run_attempt=" + source.ebpfAttempt,
+		"restart_safe_persistence_gate=passed",
+		"inherited_guard_feasibility_gate=passed",
+		"new_workload_guard_kernel_gate=passed",
+	} {
+		if err := requireHostedExactLine(path, marker); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyHostedBundle(ebpfDirectory, capabilityDirectory string, source hostedSource) error {
+	revision := source.revision
 	ebpfTests, err := findHostedEvidenceFile(ebpfDirectory, "ebpf-engine-tests.txt")
 	if err != nil {
 		return err
@@ -45,7 +86,7 @@ func verifyHostedBundle(ebpfDirectory, capabilityDirectory, revision string) err
 		return err
 	}
 
-	if err := requireHostedExactLine(ebpfTests, "ebpf_engine_runtime_gate=passed"); err != nil {
+	if err := verifyEBPFTranscript(ebpfTests, source); err != nil {
 		return err
 	}
 	if err := verifySmokeMarker(capabilitySmoke, revision != ""); err != nil {
@@ -63,7 +104,7 @@ func verifyHostedBundle(ebpfDirectory, capabilityDirectory, revision string) err
 	if err := requireHostedExactLine(capabilitySmoke, "flow_streaming=passed"); err != nil {
 		return err
 	}
-	if err := validateHostedFlowEvidence(capabilitySmoke); err != nil {
+	if err := validateHostedFlowEvidence(capabilitySmoke, revision != ""); err != nil {
 		return err
 	}
 	if err := validateHostedClusterIPEvidence(capabilitySmoke); err != nil {
@@ -105,7 +146,35 @@ type hostedFlowRecord struct {
 	SchemaVersion uint8  `json:"schema_version"`
 }
 
-func validateHostedFlowEvidence(path string) error {
+func verifyDenyIncrease(path string) error {
+	if err := requireHostedExactLine(path, "smoke_timeout_src_port=18080"); err != nil {
+		return err
+	}
+	var baseline uint64
+	for i, key := range []string{"packet_decisions_blocked_baseline", "packet_decisions_blocked_default_deny"} {
+		value, err := hostedSingleLineValue(path, key)
+		if err != nil {
+			return err
+		}
+		count, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("%s: invalid %s: %w", path, key, err)
+		}
+		if i == 0 {
+			baseline = count
+		} else if count <= baseline {
+			return fmt.Errorf("%s: denial counter did not increase from %d to %d", path, baseline, count)
+		}
+	}
+	return nil
+}
+
+func validateHostedFlowEvidence(path string, current bool) error {
+	if current {
+		if err := verifyDenyIncrease(path); err != nil {
+			return err
+		}
+	}
 	text, err := readHostedEvidence(path)
 	if err != nil {
 		return err
@@ -122,7 +191,7 @@ func validateHostedFlowEvidence(path string) error {
 				return fmt.Errorf("%s line %d has malformed flow expectation %q", path, lineNumber, line)
 			}
 			switch key {
-			case "flow_expected_src_ip", "flow_expected_dst_ip", "flow_expected_dst_port":
+			case "flow_expected_src_ip", "flow_expected_dst_ip", "flow_expected_dst_port", "flow_expected_src_port":
 			default:
 				return fmt.Errorf("%s line %d has unknown flow expectation %q", path, lineNumber, key)
 			}
@@ -163,9 +232,15 @@ func validateHostedFlowEvidence(path string) error {
 	if err != nil || destPort != 8080 {
 		return fmt.Errorf("%s has invalid flow_expected_dst_port=%q", path, expected["flow_expected_dst_port"])
 	}
+	// The current smoke client reserves 18083 outside its ephemeral range
+	// exclusively for the post-restart attempt. Old runs had no such marker.
+	sourcePort := expected["flow_expected_src_port"]
+	if (current && sourcePort != "18083") || (!current && sourcePort != "") {
+		return fmt.Errorf("%s: unexpected flow probe source port %q", path, sourcePort)
+	}
 	for _, record := range blockedDefaultDenyEgress {
 		if record.Protocol == "TCP" && record.SourceIP == sourceIP.String() &&
-			record.SourcePort != 0 && record.DestIP == destIP.String() &&
+			record.SourcePort != 0 && (!current || record.SourcePort == 18083) && record.DestIP == destIP.String() &&
 			uint64(record.DestPort) == destPort {
 			return nil
 		}
