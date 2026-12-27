@@ -93,6 +93,40 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 make build
 Use `GOARCH=arm64` for arm64 nodes. This replaces `bin/ztap` with a Linux
 binary; run `make build` again before local offline validation on macOS.
 
+## Check an edited Go file
+
+For quick feedback, pass the Go files you edited to the Python 3.8+ helper.
+Use a native target and a toolchain that supports `go test -race`. The helper
+inherits `GOOS`, `GOARCH` and `CGO_ENABLED`.
+
+```sh
+python3 tools/test-files.py --dry-run internal/flow/types.go
+python3 tools/test-files.py internal/flow/types.go internal/flow/flow_event_test.go
+```
+
+Both commands use `go list -find -race` to check that every named file is
+included and each package has test files. For example, on macOS the helper
+rejects `internal/agent/agent_linux.go` even though other agent tests can run.
+A dry run checks selection only and prints the working directory, cache,
+concurrency settings and command. Remove `--dry-run` to execute the tests.
+The second example runs
+`go test -race -count=1 ./internal/flow` once, with fresh test results and
+the same default build cache as Make. Both commands set `GOMAXPROCS=2` and
+replace `GOFLAGS` with `-p=1 -buildvcs=false` to limit concurrency and keep
+custom tags and test filters out of this check.
+
+Only the named files' packages are tested. The helper cannot establish
+coverage of a change or test downstream callers. Keep the full pre-submission
+checks below and use the Linux and kind gates for platform-specific behavior.
+
+## Replay the smoke-counter regression
+
+From a trusted checkout, run `python3 tools/agent-evals/smoke_counter.py`
+with Python 3.9+, AWK and the [pinned Git history](../tools/agent-evals/README.md).
+The replay checks the exact historical failures and tests the current
+metrics parser on 11 synthetic inputs. The kind gate separately verifies
+live traffic, counter movement and flow records.
+
 ## Test layers
 
 The default Go suite covers the policy compiler, native engine, flow monitor,
@@ -113,6 +147,13 @@ Both supported systemd parent layouts have inherited-guard feasibility tests.
 Production guard tests cover new descendants and crashes after each of its
 three program updates. Real pinned status recovery also verifies flow-reader
 reconnection on a new `AgentEpoch` with an unchanged policy epoch.
+
+The single-node smoke test copies a TCP probe into the client. It requires
+ports 18080–18083 below the Pod's ephemeral port range. The probe must
+report a connect timeout on the chosen port. A failed exec, occupied port,
+refused connection or successful connection fails the check. The initial
+denial must increase the default-deny counter. After restart, the flow
+reader must observe the reserved source port for its own connection.
 
 In kind, `.github/scripts/verify-existing-continuity.sh` tests the actual
 capability-only agent's pause, crash, and replacement. The companion
