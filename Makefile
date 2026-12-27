@@ -14,6 +14,7 @@ BPF2GO_CC ?= $(or $(shell command -v clang-18 2>/dev/null),$(wildcard /opt/homeb
 PHASE5_EVIDENCE_DIR ?= dist
 PHASE5_EXPECTED_RUN_ID ?=
 PHASE5_ENVIRONMENT_FILE ?=
+PHASE5_EXPECTED_EBPF_ATTEMPT ?=
 PHASE5_EXPECTED_MIGRATION_RUN_ID ?=
 PHASE5_EXPECTED_COMMIT ?=
 PHASE5_EXPECTED_REF ?=
@@ -25,7 +26,7 @@ PHASE5_EXPECTED_ENVIRONMENT_ARCH ?=
 PHASE5_HOSTED_EBPF_DIR ?=
 PHASE5_HOSTED_CAPABILITY_DIR ?=
 PHASE5_RUN_ID ?= $(if $(GITHUB_RUN_ID),github-$(GITHUB_RUN_ID)-$(GITHUB_SHA),local-$(shell date -u +%Y%m%dT%H%M%S)-$(shell printf '%s' "$$PPID"))
-PHASE5_VERIFY_FLAGS = $(if $(filter 1,$(PHASE5_REQUIRE_CURRENT)),--current) $(if $(PHASE5_EXPECTED_RUN_ID),--run-id "$(PHASE5_EXPECTED_RUN_ID)") $(if $(PHASE5_ENVIRONMENT_FILE),--environment "$(PHASE5_ENVIRONMENT_FILE)") $(if $(PHASE5_EXPECTED_MIGRATION_RUN_ID),--migration-ci-run-id "$(PHASE5_EXPECTED_MIGRATION_RUN_ID)") $(if $(PHASE5_EXPECTED_COMMIT),--commit "$(PHASE5_EXPECTED_COMMIT)") $(if $(PHASE5_EXPECTED_REF),--ref "$(PHASE5_EXPECTED_REF)") $(if $(PHASE5_EXPECTED_WORKFLOW_RUN_ID),--workflow-run-id "$(PHASE5_EXPECTED_WORKFLOW_RUN_ID)") $(if $(PHASE5_EXPECTED_WORKFLOW_EVENT),--workflow-event "$(PHASE5_EXPECTED_WORKFLOW_EVENT)") $(if $(PHASE5_EXPECTED_WORKFLOW_PATH),--workflow-path "$(PHASE5_EXPECTED_WORKFLOW_PATH)") $(if $(PHASE5_EXPECTED_MIGRATION_BRANCH),--migration-ci-branch "$(PHASE5_EXPECTED_MIGRATION_BRANCH)") $(if $(PHASE5_EXPECTED_ENVIRONMENT_ARCH),--environment-arch "$(PHASE5_EXPECTED_ENVIRONMENT_ARCH)") $(if $(PHASE5_HOSTED_EBPF_DIR),--hosted-ebpf-dir "$(PHASE5_HOSTED_EBPF_DIR)") $(if $(PHASE5_HOSTED_CAPABILITY_DIR),--hosted-capability-dir "$(PHASE5_HOSTED_CAPABILITY_DIR)")
+PHASE5_VERIFY_FLAGS = $(if $(filter 1,$(PHASE5_REQUIRE_CURRENT)),--current) $(if $(PHASE5_EXPECTED_RUN_ID),--run-id "$(PHASE5_EXPECTED_RUN_ID)") $(if $(PHASE5_ENVIRONMENT_FILE),--environment "$(PHASE5_ENVIRONMENT_FILE)") $(if $(PHASE5_EXPECTED_MIGRATION_RUN_ID),--migration-ci-run-id "$(PHASE5_EXPECTED_MIGRATION_RUN_ID)") $(if $(PHASE5_EXPECTED_EBPF_ATTEMPT),--ebpf-run-attempt "$(PHASE5_EXPECTED_EBPF_ATTEMPT)") $(if $(PHASE5_EXPECTED_COMMIT),--commit "$(PHASE5_EXPECTED_COMMIT)") $(if $(PHASE5_EXPECTED_REF),--ref "$(PHASE5_EXPECTED_REF)") $(if $(PHASE5_EXPECTED_WORKFLOW_RUN_ID),--workflow-run-id "$(PHASE5_EXPECTED_WORKFLOW_RUN_ID)") $(if $(PHASE5_EXPECTED_WORKFLOW_EVENT),--workflow-event "$(PHASE5_EXPECTED_WORKFLOW_EVENT)") $(if $(PHASE5_EXPECTED_WORKFLOW_PATH),--workflow-path "$(PHASE5_EXPECTED_WORKFLOW_PATH)") $(if $(PHASE5_EXPECTED_MIGRATION_BRANCH),--migration-ci-branch "$(PHASE5_EXPECTED_MIGRATION_BRANCH)") $(if $(PHASE5_EXPECTED_ENVIRONMENT_ARCH),--environment-arch "$(PHASE5_EXPECTED_ENVIRONMENT_ARCH)") $(if $(PHASE5_HOSTED_EBPF_DIR),--hosted-ebpf-dir "$(PHASE5_HOSTED_EBPF_DIR)") $(if $(PHASE5_HOSTED_CAPABILITY_DIR),--hosted-capability-dir "$(PHASE5_HOSTED_CAPABILITY_DIR)")
 
 BIN_DIR := $(CURDIR)/bin
 TOOLS_DIR := $(BIN_DIR)/tools
@@ -35,7 +36,8 @@ ACTIONLINT_VERSION := v1.7.12
 ACTIONLINT := $(TOOLS_DIR)/actionlint
 GOVULNCHECK_VERSION := v1.1.4
 GOVULNCHECK := $(TOOLS_DIR)/govulncheck
-GO_FILES := $(shell find . \( -path './vendor' -o -path './.cache' \
+# Defer the source tree walk until fmt-check needs the file list.
+GO_FILES = $(shell find . \( -path './vendor' -o -path './.cache' \
 	-o -path './bin' -o -path './dist' -o -path './.git' \) -prune \
 	-o -type f -name '*.go' -print)
 
@@ -61,7 +63,7 @@ vet:
 	GOCACHE="$(GOCACHE)" GOFLAGS="$(GOFLAGS)" $(GO) vet ./...
 
 fmt-check:
-	@unformatted="$$(gofmt -l $(GO_FILES))"; \
+	@unformatted="$$(gofmt -l $(GO_FILES))" || exit 1; \
 	if [ -n "$$unformatted" ]; then \
 		printf '%s\n' "$$unformatted"; \
 		exit 1; \

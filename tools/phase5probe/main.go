@@ -6,13 +6,17 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"time"
 )
 
 func main() {
+	denyTarget := flag.String("deny-target", "", "smoke test: require a TCP connect timeout to an IPv4 address and port")
+	sourcePort := flag.Int("source-port", 0, "source port reserved for this smoke attempt")
 	continuity := flag.Bool("continuity", false, "require zero observed prohibited responses through an outage")
 	allowedURL := flag.String("allowed-url", "", "allowed control URL for continuity mode")
 	releaseFile := flag.String("unclassified-until", "", "continuity mode: reject even control connections until this classification-release marker exists")
@@ -24,6 +28,9 @@ func main() {
 	flag.Parse()
 
 	run := func() error {
+		if *denyTarget != "" || *sourcePort != 0 {
+			return probeDeniedTCP(*denyTarget, *sourcePort, *requestTimeout)
+		}
 		if *continuity {
 			return runClassificationProbe(*urlFlag, *allowedURL, *interval, *requestTimeout, *maxDuration, *stopFile, *releaseFile, os.Stdout)
 		}
@@ -33,6 +40,26 @@ func main() {
 		fmt.Fprintf(os.Stderr, "phase5 rollout probe: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// A timeout is a necessary observation, not sufficient evidence of policy
+// enforcement. The harness also checks a counter delta or a matching flow.
+func probeDeniedTCP(target string, sourcePort int, timeout time.Duration) error {
+	addr, err := netip.ParseAddrPort(target)
+	if err != nil || !addr.Addr().Is4() || addr.Port() == 0 || sourcePort < 1 || sourcePort > 65535 || timeout <= 0 {
+		return errors.New("expected IPv4 target, valid ports and positive timeout")
+	}
+	dialer := net.Dialer{Timeout: timeout, LocalAddr: &net.TCPAddr{Port: sourcePort}}
+	conn, err := dialer.Dial("tcp4", addr.String())
+	if err == nil {
+		_ = conn.Close()
+		return fmt.Errorf("unexpectedly connected to %s", addr)
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("expected connect timeout: %w", err)
+	}
+	fmt.Printf("connect_timeout_src_port=%d\n", sourcePort)
+	return nil
 }
 
 type failOpenTracker struct {

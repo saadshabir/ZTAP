@@ -113,6 +113,7 @@ jobs:
         run: |
           shellcheck --version
           shellcheck .github/scripts/*.sh .github/scripts/lib/*.sh .github/scripts/tests/*.sh tools/measure-reconciliation.sh
+          bash .github/scripts/tests/deny-probe-test.sh
           bash .github/scripts/tests/multinode-churn-test.sh
           make actionlint
 
@@ -148,7 +149,6 @@ jobs:
     name: Go Tests (Linux)
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.run_performance_preflight }}
     runs-on: ubuntu-24.04
-    needs: lint
     timeout-minutes: 30
 
     steps:
@@ -162,12 +162,17 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          # Share race builds with eBPF verification, separate from the default tools cache.
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            Makefile
 
       - name: Download dependencies
         run: go mod download
 
       - name: Run tests
-        run: go test ./... -race -timeout 10m
+        run: go test ./... -race -count=1 -timeout 10m
 
   test-integration:
     name: Integration Tests (Linux)
@@ -300,6 +305,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            Makefile
 
       - name: Install eBPF build dependencies
         run: |
@@ -316,6 +325,8 @@ jobs:
             sudo mount -t bpf bpffs /sys/fs/bpf
           fi
           printf 'restart_safe_kernel=%s\n' "$(uname -r)" | tee ebpf-engine-tests.txt
+          printf 'ebpf_source_sha=%s\nebpf_run_id=%s\nebpf_run_attempt=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> ebpf-engine-tests.txt
           sudo --preserve-env=PATH,HOME,GOFLAGS,GOMODCACHE,GOCACHE go test -race -count=1 -tags integration -timeout=10m -v ./internal/enforcer/... ./internal/agent/... ./internal/node/... ./internal/cli/... ./internal/telemetry/... 2>&1 | tee -a ebpf-engine-tests.txt
           printf '%s\n' 'restart_safe_persistence_gate=passed' 'inherited_guard_feasibility_gate=passed' 'new_workload_guard_kernel_gate=passed' 'ebpf_engine_runtime_gate=passed' >> ebpf-engine-tests.txt
 
@@ -328,10 +339,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Both kind jobs use fresh runners and build their own images. Required CI
+  # still checks lint and test-go even though neither cluster waits for them.
   capability-agent:
     name: Capability-only Agent (Kubernetes)
     runs-on: ubuntu-24.04
-    needs: [lint, test-go]
     # Forked PRs cannot run the host bpffs and eBPF attach steps.
     if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.run_performance_preflight) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     timeout-minutes: 35
@@ -371,6 +383,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          # Both clusters install kind and compile the same preflight CLI.
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            .github/scripts/create-kind-cluster.sh
 
       - name: Configure Docker Hub cache mirror
         run: |
@@ -440,8 +457,8 @@ jobs:
       - name: Check deployment prerequisites before installing the agent
         run: |
           bash .github/scripts/harden-kind-system-pods.sh
-          make build
-          ./bin/ztap preflight cluster
+          # Reuse this compilation in install-kind-agent.sh's coverage check.
+          go run ./cmd/ztap preflight cluster
           bash examples/kind-demo/node-preflight.sh
 
       - name: Exercise the shipped capability-only DaemonSet
@@ -510,7 +527,6 @@ jobs:
   multinode-churn:
     name: Multi-node sustained churn (Kubernetes)
     runs-on: ubuntu-24.04
-    needs: [lint, test-go]
     # This gate loads eBPF programs on two disposable nodes.
     if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.run_performance_preflight) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     timeout-minutes: 25
@@ -534,6 +550,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            .github/scripts/create-kind-cluster.sh
 
       - name: Configure Docker Hub cache mirror
         run: |
@@ -789,20 +809,23 @@ jobs:
              .head_repository.full_name == $repository' \
             <<< "$migration_run" >/dev/null
 
+          migration_jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${MIGRATION_CI_RUN_ID}/jobs?per_page=100")"
           require_successful_job() {
             local job_name="$1"
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${MIGRATION_CI_RUN_ID}/jobs?per_page=100" |
-              jq -e --arg name "$job_name" '
-                [.jobs[] | select(
-                  .name == $name and
-                  .status == "completed" and
-                  .conclusion == "success"
-                )] | length == 1
-              ' >/dev/null
+            jq -e --arg name "$job_name" '
+              [.jobs[] | select(.name == $name)]
+              | length == 1 and .[0].status == "completed" and .[0].conclusion == "success"
+            ' <<< "$migration_jobs" >/dev/null
           }
           require_successful_job 'Required CI'
           require_successful_job 'eBPF Verification (Linux)'
           require_successful_job 'Capability-only Agent (Kubernetes)'
+          # A partial rerun can retain the eBPF job from an earlier attempt.
+          ebpf_attempt="$(jq -er '
+            .jobs[] | select(.name == "eBPF Verification (Linux)") | .run_attempt
+            | numbers | select(. > 0 and floor == .)
+          ' <<< "$migration_jobs")"
+          printf 'EBPF_RUN_ATTEMPT=%s\n' "$ebpf_attempt" >> "$GITHUB_ENV"
           printf 'trusted_source_run=%s\nsource_commit=%s\nsource_branch=%s\n' \
             "$MIGRATION_CI_RUN_ID" "$GITHUB_SHA" "$GITHUB_REF_NAME"
 
@@ -910,6 +933,7 @@ jobs:
             PHASE5_EXPECTED_RUN_ID="$PHASE5_RUN_ID" \
             PHASE5_ENVIRONMENT_FILE=performance-preflight-environment.txt \
             PHASE5_EXPECTED_MIGRATION_RUN_ID="$MIGRATION_CI_RUN_ID" \
+            PHASE5_EXPECTED_EBPF_ATTEMPT="$EBPF_RUN_ATTEMPT" \
             PHASE5_EXPECTED_COMMIT="$GITHUB_SHA" \
             PHASE5_EXPECTED_REF="$GITHUB_REF" \
             PHASE5_EXPECTED_WORKFLOW_RUN_ID="$GITHUB_RUN_ID" \

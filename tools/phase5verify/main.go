@@ -28,6 +28,7 @@ func main() {
 	directory := flag.String("dir", "dist", "directory containing Phase 5 JSON evidence")
 	expectedRunID := flag.String("run-id", "", "expected run ID shared by the Phase 5 artifacts")
 	environmentPath := flag.String("environment", "", "optional phase5-environment.txt path to validate")
+	expectedEBPFAttempt := flag.String("ebpf-run-attempt", "", "expected attempt of the trusted Migration CI eBPF job")
 	expectedMigrationRunID := flag.String("migration-ci-run-id", "", "expected trusted Migration CI workflow run ID")
 	expectedCommit := flag.String("commit", "", "expected source commit for measurements, environment and executable evidence")
 	expectedRef := flag.String("ref", "", "expected workflow ref recorded in the environment file")
@@ -79,7 +80,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "phase5verify: hosted eBPF and capability-agent directories must be supplied together")
 			os.Exit(1)
 		}
-		if err := verifyHostedBundle(*hostedEBPFDirectory, *hostedCapabilityDirectory, revision); err != nil {
+		if err := verifyHostedBundle(*hostedEBPFDirectory, *hostedCapabilityDirectory, hostedSource{revision, *expectedMigrationRunID, *expectedEBPFAttempt}); err != nil {
 			fmt.Fprintf(os.Stderr, "phase5verify: hosted evidence: %v\n", err)
 			os.Exit(1)
 		}
