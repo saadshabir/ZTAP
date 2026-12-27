@@ -944,6 +944,8 @@ func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
 	provider.snapshot.EventDrops[0].Count = 3
 	provider.snapshot.SlotCleanupFailures = 3
 	status.refreshEngineMetrics()
+	// Polling the same cumulative snapshot again must add zero to every counter.
+	status.refreshEngineMetrics()
 
 	recorder := httptest.NewRecorder()
 	status.server.Handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -965,7 +967,7 @@ func TestNativeAgentPublishesReconciliationAndEngineMetrics(t *testing.T) {
 		`ztap_flow_events_dropped_total{reason="ring_full"} 3`,
 		`ztap_policy_slot_cleanup_failures_total 3`,
 	} {
-		if !strings.Contains(body, want) {
+		if !strings.Contains(body, "\n"+want+"\n") {
 			t.Fatalf("metrics body missing %q:\n%s", want, body)
 		}
 	}

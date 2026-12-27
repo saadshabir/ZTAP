@@ -82,4 +82,6 @@ func TestConcurrentEngineMetricsRefreshPreservesCounterOrder(t *testing.T) {
 	status.setEngineMetricsProvider(replacement)
 	status.refreshEngineMetrics()
 	assertCounter(status.packetDecisions.WithLabelValues("allowed", "egress", "rule"), 602)
+	assertCounter(status.flowDrops.WithLabelValues("ring_full"), 602)
+	assertCounter(status.slotCleanupFailures, 602)
 }
