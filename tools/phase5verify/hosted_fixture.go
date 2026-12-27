@@ -64,13 +64,9 @@ func validateHostedObjectNames(path, text, prefix string, expectedCount, width i
 		if !strings.HasPrefix(line, namePrefix) {
 			continue
 		}
-		suffix := strings.TrimPrefix(line, namePrefix)
-		if len(suffix) != width {
-			return fmt.Errorf("%s contains malformed %s object name %q", path, prefix, line)
-		}
-		index, err := strconv.Atoi(suffix)
-		if err != nil || index < 0 || index >= expectedCount {
-			return fmt.Errorf("%s contains out-of-range %s object name %q", path, prefix, line)
+		index, err := parseHostedFixtureIndex(path, strings.TrimPrefix(line, "name: "), prefix, width, expectedCount)
+		if err != nil {
+			return err
 		}
 		if _, duplicate := seen[index]; duplicate {
 			return fmt.Errorf("%s repeats %s object name %q", path, prefix, line)
@@ -453,7 +449,7 @@ func parseHostedFixtureIndex(path, name, prefix string, width, count int) (int, 
 		return 0, fmt.Errorf("%s contains malformed fixture object name %q", path, name)
 	}
 	suffix := strings.TrimPrefix(name, prefix)
-	if len(suffix) != width {
+	if len(suffix) != width || strings.Trim(suffix, "0123456789") != "" {
 		return 0, fmt.Errorf("%s contains malformed fixture object name %q", path, name)
 	}
 	index, err := strconv.Atoi(suffix)

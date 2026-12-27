@@ -130,10 +130,26 @@ func validateHostedGuardEvidence(directory string) error {
 			if len(after) < len(before) || uint64(before[len(before)-1].TimestampNS) > metadata.End || uint64(before[len(before)-1].TimestampNS) < metadata.Start+uint64(2*time.Second) || after[len(after)-1].Allowed == 0 || after[len(after)-1].AllowedAttempts <= before[len(before)-1].AllowedAttempts {
 				return errors.New("guard evidence lacks the outage interval or recovered allowed control")
 			}
+			// The snapshot may end slightly before the observation clock does.
+			// Check the intervening reports in the complete transcript too.
+			for _, record := range after[len(before):] {
+				if uint64(record.TimestampNS) <= metadata.End && record.Allowed != 0 {
+					return errors.New("guard control connected before the outage ended")
+				}
+			}
+			var progress guardPacketReport
+			advances := 0
 			for index, record := range before {
+				if record.TimestampNS > progress.TimestampNS && record.AllowedAttempts > progress.AllowedAttempts && record.ProhibitedAttempts > progress.ProhibitedAttempts {
+					advances++
+					progress = record
+				}
 				if record != after[index] {
 					return errors.New("guard pre-recovery evidence is not a prefix of the final transcript")
 				}
+			}
+			if advances < 8 || uint64(progress.TimestampNS) < metadata.Start+uint64(2*time.Second) {
+				return errors.New("guard traffic attempts did not advance through the outage")
 			}
 		}
 	}

@@ -64,7 +64,7 @@ func writeGuardEvidenceFixture(t *testing.T) string {
 }
 
 func TestGuardEvidenceRejectsMissingZeroAndTransientEarlyTraffic(t *testing.T) {
-	for _, mode := range []string{"missing-zero", "early-connection", "wrong-cgroup"} {
+	for _, mode := range []string{"missing-zero", "early-connection", "wrong-cgroup", "premature-recovery", "replayed-samples"} {
 		t.Run(mode, func(t *testing.T) {
 			root := writeGuardEvidenceFixture(t)
 			if err := validateHostedGuardEvidence(root); err != nil {
@@ -83,6 +83,18 @@ func TestGuardEvidenceRejectsMissingZeroAndTransientEarlyTraffic(t *testing.T) {
 				data = []byte(strings.Replace(string(data), `,"unknown_tcp_connections":0`, "", 1))
 			case "early-connection":
 				data = []byte(strings.Replace(string(data), `"unknown_tcp_connections":0`, `"unknown_tcp_connections":1`, 1))
+			case "premature-recovery":
+				data = []byte(strings.Replace(string(data), `"timestamp_ns":104000000000`, `"timestamp_ns":102900000000`, 1))
+			case "replayed-samples":
+				lines := strings.Split(string(data), "\n")
+				for i := 1; i < 11; i++ {
+					lines[i] = lines[0]
+				}
+				data = []byte(strings.Join(lines, "\n"))
+				before := filepath.Join(root, "restart-guard-evidence", "pause-egress-before.jsonl")
+				if err := os.WriteFile(before, []byte(strings.Join(lines[:12], "\n")+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			case "wrong-cgroup":
 				data = []byte(strings.Replace(string(data), `"cgroup_id":10`, `"cgroup_id":11`, 1))
 			}

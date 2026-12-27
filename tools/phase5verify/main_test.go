@@ -1676,6 +1676,14 @@ func referenceHostedFixture(includePolicyBuckets bool) string {
 	return fixture.String()
 }
 
+func TestHostedFixtureRejectsSignedIndices(t *testing.T) {
+	for _, suffix := range []string{"+01", "-00"} {
+		if _, err := parseHostedFixtureIndex("fixture.yaml", "pod-"+suffix, "pod-", 3, 2); err == nil {
+			t.Fatalf("accepted signed suffix %q", suffix)
+		}
+	}
+}
+
 func TestValidateHostedObjectNamesRejectsDuplicate(t *testing.T) {
 	text := "name: reference-pod-000\nname: reference-pod-000\n"
 	if err := validateHostedObjectNames("fixture.yaml", text, "reference-pod-", 2, 3); err == nil {

@@ -505,10 +505,12 @@ func runPhase5AgentResourceSample(t *testing.T, clockTicks int64) (float64, floa
 	if err != nil {
 		t.Fatalf("read resource helper end usage: %v", err)
 	}
+	// Match elapsed time to the tick samples, excluding the helper's
+	// shutdown grace period after our last /proc read.
+	elapsed := time.Since(started)
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("resource helper: %v", err)
 	}
-	elapsed := time.Since(started)
 	if elapsed <= 0 {
 		t.Fatal("resource helper sample duration is not positive")
 	}

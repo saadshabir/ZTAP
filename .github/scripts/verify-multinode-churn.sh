@@ -15,8 +15,11 @@ set -euo pipefail
 test "${ZTAP_KINDNET_NETWORKPOLICY_DISABLED:-}" = 1
 duration="${ZTAP_CHURN_SECONDS:-120}"
 cycles="${ZTAP_CHURN_CYCLES:-6}"
-[[ "$duration" =~ ^[0-9]+$ ]] && test "$duration" -ge 120
-[[ "$cycles" =~ ^[0-9]+$ ]] && test "$cycles" -ge 6
+if ! [[ "$duration" =~ ^[1-9][0-9]*$ && "$cycles" =~ ^[1-9][0-9]*$ ]] ||
+  ! test "$duration" -ge 120 || ! test "$cycles" -ge 6; then
+  printf '%s\n' 'churn requires decimal seconds >= 120 and cycles >= 6' >&2
+  exit 1
+fi
 nodes="$(kubectl get nodes -o json)"
 test "$(jq '.items | length' <<< "$nodes")" -eq 2
 fixtures="$(kubectl get namespace ztap-churn-a ztap-churn-b ztap-churn-remote --ignore-not-found -o name)"

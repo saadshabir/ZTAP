@@ -119,6 +119,7 @@ type ResolutionInput struct {
 // RejectedPolicy is a stable diagnostic for a policy excluded from ordinary
 // rule compilation. Selected local subjects are quarantined independently.
 type RejectedPolicy struct {
+	UID        string
 	Document   int
 	Namespace  string
 	Name       string
@@ -713,6 +714,7 @@ func (s *compileState) appendNamedCIDRDestinations(destinations []namedDestinati
 func (s *compileState) addRejected(policy *NativeNetworkPolicy, err error) {
 	diagnostic := RejectedPolicy{Document: 1, Namespace: nativePolicyNamespace(policy), Name: nativePolicyName(policy), Message: err.Error()}
 	if policy != nil && policy.NetworkPolicy != nil {
+		diagnostic.UID = string(policy.UID)
 		diagnostic.Generation = policy.Generation
 	}
 	var validationErr NativeValidationError

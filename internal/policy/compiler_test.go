@@ -362,6 +362,7 @@ func TestCompileNativePoliciesQuarantinesOnlyRejectedLocalSubjects(t *testing.T)
 	bad := nativePolicy("default", "bad-ingress", map[string]string{"app": "bad"}, []string{"Ingress"}, []networkingv1.NetworkPolicyIngressRule{
 		{From: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "198.51.100.0/24"}}}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromString("invalid_port"))}}},
 	}, nil)
+	bad.UID = "policy-uid"
 	bad.Generation = 11
 	good := nativePolicy("default", "good-egress", map[string]string{"app": "good"}, []string{"Egress"}, nil, []networkingv1.NetworkPolicyEgressRule{
 		{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "203.0.113.9/32"}}}, Ports: []networkingv1.NetworkPolicyPort{{Protocol: new(corev1.ProtocolTCP), Port: new(intstr.FromInt(443))}}},
@@ -378,6 +379,9 @@ func TestCompileNativePoliciesQuarantinesOnlyRejectedLocalSubjects(t *testing.T)
 	}
 	if len(result.Rejected) != 1 || result.Rejected[0].Name != "bad-ingress" || result.Rejected[0].Field != "spec.ingress[0].ports[0].port" {
 		t.Fatalf("rejected = %#v", result.Rejected)
+	}
+	if result.Rejected[0].UID != "policy-uid" {
+		t.Fatalf("missing rejected UID: %+v", result.Rejected[0])
 	}
 	if result.Rejected[0].Generation != 11 {
 		t.Fatalf("rejected generation = %d, want 11", result.Rejected[0].Generation)
