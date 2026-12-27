@@ -2,9 +2,11 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/saadshabir/ZTAP/internal/node"
 	"github.com/spf13/cobra"
@@ -12,9 +14,17 @@ import (
 
 func newNodeInitCmd() *cobra.Command {
 	var name, root, runDir, kubeconfig string
-	var stay bool
+	var stay, checkReady bool
 	c := &cobra.Command{Use: "node-init", Short: "Prepare authenticated node bootstrap for the workload guard", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if checkReady {
+				last, err := node.BootstrapLastSuccess(runDir)
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), last.UTC().Format(time.RFC3339Nano))
+				return err
+			}
 			if name == "" {
 				return errors.New("--node-name is required")
 			}
@@ -31,6 +41,7 @@ func newNodeInitCmd() *cobra.Command {
 	c.Flags().StringVar(&root, "cgroup-root", "/sys/fs/cgroup", "Mounted cgroup v2 root")
 	c.Flags().StringVar(&runDir, "run-dir", "/run/ztap", "Protected node bootstrap directory")
 	c.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Kubeconfig; empty uses in-cluster credentials")
+	c.Flags().BoolVar(&checkReady, "check-ready", false, "Check the running initializer in this container and print its last successful publication time")
 	c.Flags().BoolVar(&stay, "stay", false, "Keep refreshing authenticated node bootstrap state")
 	return c
 }

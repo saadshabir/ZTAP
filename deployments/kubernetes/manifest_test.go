@@ -26,6 +26,11 @@ func TestNodeInitializerHasNoEnforcementCapabilitiesOrPins(t *testing.T) {
 		t.Fatal("initializer must have one container")
 	}
 	container := containers[0].(map[string]interface{})
+	probe, ok := nestedMap(container, "readinessProbe", "exec")
+	if !ok || fmt.Sprint(stringSlice(probe["command"])) != "[/ztap node-init --check-ready]" ||
+		!contains(stringSlice(container["args"]), "--stay") {
+		t.Fatal("initializer readiness must check the long-running publisher")
+	}
 	security, ok := container["securityContext"].(map[string]interface{})
 	if !ok || security["privileged"] != false || security["allowPrivilegeEscalation"] != false || security["readOnlyRootFilesystem"] != true {
 		t.Fatalf("unsafe initializer: %#v", security)
